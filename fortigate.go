@@ -30,6 +30,30 @@ func newFortiClient(cfg *Settings) (*FortiClient, error) {
 	}, nil
 }
 
+func newFortiClientForGateway(gw *FortiGateway) (*FortiClient, error) {
+	if err := gw.ReadyForAPI(); err != nil {
+		return nil, err
+	}
+	return &FortiClient{
+		baseURL: strings.TrimRight(strings.TrimSpace(gw.URL), "/"),
+		token:   strings.TrimSpace(gw.Token),
+		caPEM:   strings.TrimSpace(gw.CAPEM),
+		vdom:    gw.EffectiveVDOM(),
+	}, nil
+}
+
+func newFortiClientForGatewayAllowDisabled(gw *FortiGateway) (*FortiClient, error) {
+	if err := gw.ReadyForCleanupAPI(); err != nil {
+		return nil, err
+	}
+	return &FortiClient{
+		baseURL: strings.TrimRight(strings.TrimSpace(gw.URL), "/"),
+		token:   strings.TrimSpace(gw.Token),
+		caPEM:   strings.TrimSpace(gw.CAPEM),
+		vdom:    gw.EffectiveVDOM(),
+	}, nil
+}
+
 type FortiSystemStatus struct {
 	Version  string
 	Model    string
@@ -122,7 +146,7 @@ func translateHTTPError(err error) error {
 	case strings.Contains(low, "x509") || strings.Contains(low, "certificate") || strings.Contains(low, "ip sans") || strings.Contains(low, "unknown authority"):
 		return fmt.Errorf("飞塔 HTTPS 证书校验失败 (%s)。宿主永不关闭 TLS 校验：请使用仓库 scripts/setup-fortigate-tls 脚本为飞塔签发含 IP SAN 的证书，并将 CA PEM 填入插件设置「飞塔 CA 根证书」", msg)
 	case strings.Contains(low, "not allowed to connect"):
-		return fmt.Errorf("宿主拒绝连接飞塔地址 (%s)。请确认已在插件设置中保存以 https:// 开头的 fortigate_url", msg)
+		return fmt.Errorf("宿主拒绝连接飞塔地址 (%s)。请在插件系统设置中将此 https:// 地址加入「默认飞塔地址 (fortigate_url)」或「扩展飞塔节点 HTTPS 白名单 (extra_fortigate_urls)」并保存", msg)
 	default:
 		return fmt.Errorf("请求飞塔 API 失败: %s", msg)
 	}

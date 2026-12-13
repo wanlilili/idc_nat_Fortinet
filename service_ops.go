@@ -38,22 +38,74 @@ func randomStartOffset(span int) int {
 }
 
 func pickFreeExtPort(cfg *Settings, used map[int]bool, skip map[int]bool) (int, error) {
-	span := cfg.PortMax - cfg.PortMin + 1
+	return pickFreeExtPortRange(cfg.PortMin, cfg.PortMax, cfg.ReservedPorts, used, skip)
+}
+
+func pickFreeExtPortForGateway(gw *FortiGateway, used map[int]bool, skip map[int]bool) (int, error) {
+	minP, maxP := gw.EffectivePortRange()
+	return pickFreeExtPortRange(minP, maxP, gw.ReservedPortsMap(), used, skip)
+}
+
+func pickFreeExtPortRange(portMin, portMax int, reserved map[int]bool, used map[int]bool, skip map[int]bool) (int, error) {
+	span := portMax - portMin + 1
 	if span <= 0 {
 		return 0, errors.New("端口池区间配置无效")
 	}
 	start := randomStartOffset(span)
 	for i := 0; i < span; i++ {
-		cand := cfg.PortMin + (start+i)%span
-		if cfg.ReservedPorts[cand] || used[cand] || (skip != nil && skip[cand]) {
+		cand := portMin + (start+i)%span
+		if (reserved != nil && reserved[cand]) || used[cand] || (skip != nil && skip[cand]) {
 			continue
 		}
 		return cand, nil
 	}
-	return 0, fmt.Errorf("公网入口端口池 (%d–%d) 已全部分配完毕，请联系管理员扩容", cfg.PortMin, cfg.PortMax)
+	return 0, fmt.Errorf("公网入口端口池 (%d–%d) 已全部分配完毕，请联系管理员扩容", portMin, portMax)
 }
 
-func ensureStateFromService(st *ServiceNATState, svc *sdk.Service, cfg *Settings, eq EffectiveQuota) {
+func resolveServiceContext(cfg *Settings, svc *sdk.Service, st *ServiceNATState) (*FortiGateway, EffectiveQuota, []PublicIPPool, error) {
+	gws := loadAllGateways(cfg)
+	tiers := loadPlanTiers()
+	var ov *QuotaOverride
+	if st != nil {
+		ov = st.Override
+	}
+	gw, reason := ResolveGateway(cfg, svc, gws, st, tiers, ov)
+	if gw == nil {
+		return nil, EffectiveQuota{DisabledReason: reason}, nil, errors.New(reason)
+	}
+	pools := loadIPPoolsForGateway(cfg, gw)
+	eq := ResolveQuotaForGateway(cfg, svc, gw, tiers, ov, pools)
+	if !eq.Enabled {
+		return gw, eq, pools, errors.New(eq.DisabledReason)
+	}
+	return gw, eq, pools, nil
+}
+
+func resolveSlotGateway(cfg *Settings, svc *sdk.Service, st *ServiceNATState, slot *PortSlot) (*FortiGateway, []PublicIPPool, error) {
+	effID := ""
+	if slot != nil && strings.TrimSpace(slot.GatewayID) != "" {
+		effID = strings.TrimSpace(slot.GatewayID)
+	} else if st != nil && strings.TrimSpace(st.GatewayID) != "" {
+		effID = strings.TrimSpace(st.GatewayID)
+	}
+	if effID != "" {
+		gw, ok := findGatewayByID(cfg, effID)
+		if !ok {
+			return nil, nil, fmt.Errorf("槽位关联的飞塔网关 (%s) 不存在", effID)
+		}
+		return gw, loadIPPoolsForGateway(cfg, gw), nil
+	}
+	gw, _, pools, err := resolveServiceContext(cfg, svc, st)
+	if err != nil {
+		if gw != nil {
+			return gw, pools, nil
+		}
+		return nil, nil, err
+	}
+	return gw, pools, nil
+}
+
+func ensureStateFromService(st *ServiceNATState, svc *sdk.Service, cfg *Settings, gw *FortiGateway, eq EffectiveQuota) {
 	if svc == nil {
 		return
 	}
@@ -64,7 +116,14 @@ func ensureStateFromService(st *ServiceNATState, svc *sdk.Service, cfg *Settings
 	st.UserEmail = svc.UserEmail
 	st.PlanID = svc.PlanID
 	st.PlanName = svc.PlanName
-	if ip, err := SelectInternalIPv4(svc, cfg); err == nil {
+	if gw != nil {
+		st.GatewayID = gw.ID
+		st.GatewayName = gw.Name
+	} else if eq.GatewayID != "" {
+		st.GatewayID = eq.GatewayID
+		st.GatewayName = eq.GatewayName
+	}
+	if ip, err := SelectInternalIPv4ForGateway(svc, cfg, gw); err == nil {
 		st.InternalIP = ip
 	}
 	if eq.PublicIP != "" {
@@ -100,11 +159,37 @@ func poolMetaForIP(pools []PublicIPPool, cfg *Settings, extIP string) (extIntf, 
 	return extIntf, prefix, policyID
 }
 
+func poolMetaForGatewayIP(pools []PublicIPPool, gw *FortiGateway, extIP string) (extIntf, prefix string, policyID int) {
+	extIntf = gw.EffectiveExtInterface()
+	prefix = gw.EffectiveVIPGrpPrefix()
+	policyID = gw.EffectivePolicyID()
+	for _, p := range pools {
+		if p.IP == extIP && p.Enabled {
+			if p.ExtInterface != "" {
+				extIntf = p.ExtInterface
+			}
+			if p.VIPGrpPrefix != "" {
+				prefix = p.VIPGrpPrefix
+			}
+			if p.PolicyID > 0 {
+				policyID = p.PolicyID
+			}
+			break
+		}
+	}
+	return extIntf, prefix, policyID
+}
+
 // collectFortiUsedPorts best-effort fetches live VIPs on FortiGate for extIP so random
 // allocation avoids any manually pre-existing VIPs outside plugin KV.
 func collectFortiUsedPorts(cfg *Settings, extIP string) map[int]bool {
+	gw, _ := findGatewayByID(cfg, "default")
+	return collectFortiUsedPortsForGateway(gw, extIP)
+}
+
+func collectFortiUsedPortsForGateway(gw *FortiGateway, extIP string) map[int]bool {
 	out := map[int]bool{}
-	fc, err := newFortiClient(cfg)
+	fc, err := newFortiClientForGateway(gw)
 	if err != nil {
 		return out
 	}
@@ -124,7 +209,7 @@ func collectFortiUsedPorts(cfg *Settings, extIP string) map[int]bool {
 }
 
 // EnsureServiceSlots automatically allocates distinct random external ports from
-// [cfg.PortMin, cfg.PortMax] up to eq.PortQuota and locks them to this VM in KV.
+// the matched gateway's port range up to eq.PortQuota and locks them to this VM in KV.
 // Existing fixed external ports are NEVER altered or removed by quota reductions.
 func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int, error) {
 	if svc == nil {
@@ -134,36 +219,33 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 	if err != nil {
 		return 0, err
 	}
-	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	eq := ResolveQuota(cfg, svc, tiers, st0.Override, pools)
-	if !eq.Enabled || eq.PortQuota <= 0 {
+	gw, eq, _, ctxErr := resolveServiceContext(cfg, svc, st0)
+	if ctxErr != nil || !eq.Enabled || eq.PortQuota <= 0 {
 		return 0, nil
 	}
 	if len(st0.Slots) >= eq.PortQuota {
-		// Refresh cached hostname/plan metadata if changed.
-		if found0 && (st0.Hostname != svc.Hostname || st0.PlanID != svc.PlanID) {
-			ensureStateFromService(st0, svc, cfg, eq)
+		if found0 && (st0.Hostname != svc.Hostname || st0.PlanID != svc.PlanID || st0.GatewayID != gw.ID) {
+			ensureStateFromService(st0, svc, cfg, gw, eq)
 			_ = saveServiceState(st0)
 		}
 		return 0, nil
 	}
 
 	var addedPorts []int
-	err = withPoolLock(eq.PublicIP, func() error {
+	err = withPoolLock(poolLockKey(gw.ID, eq.PublicIP), func() error {
 		st, _, err := loadServiceState(svc.ID)
 		if err != nil {
 			return err
 		}
-		eqNow := ResolveQuota(cfg, svc, loadPlanTiers(), st.Override, loadIPPools(cfg))
-		if !eqNow.Enabled || len(st.Slots) >= eqNow.PortQuota {
+		gwNow, eqNow, _, nowErr := resolveServiceContext(cfg, svc, st)
+		if nowErr != nil || !eqNow.Enabled || len(st.Slots) >= eqNow.PortQuota {
 			return nil
 		}
 		used, err := loadUsedPorts(eqNow.PublicIP)
 		if err != nil {
 			return fmt.Errorf("读取已用端口池失败: %w", err)
 		}
-		for p := range collectFortiUsedPorts(cfg, eqNow.PublicIP) {
+		for p := range collectFortiUsedPortsForGateway(gwNow, eqNow.PublicIP) {
 			used[p] = true
 		}
 		for _, s := range st.Slots {
@@ -176,7 +258,7 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
 		var writtenKeys []string
 		for i := 0; i < need; i++ {
-			extPort, err := pickFreeExtPort(cfg, used, nil)
+			extPort, err := pickFreeExtPortForGateway(gwNow, used, nil)
 			if err != nil {
 				for _, k := range writtenKeys {
 					_ = host.KVDelete(k)
@@ -186,6 +268,7 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 			used[extPort] = true
 			slot := PortSlot{
 				ID:          randomID("s"),
+				GatewayID:   gwNow.ID,
 				ExtIP:       eqNow.PublicIP,
 				ExtPort:     extPort,
 				Mapped:      false,
@@ -194,6 +277,7 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 			lease := PortLeaseRecord{
 				ServiceID: svc.ID,
 				Hostname:  svc.Hostname,
+				GatewayID: gwNow.ID,
 				SlotID:    slot.ID,
 				Mapped:    false,
 				ExtIP:     eqNow.PublicIP,
@@ -210,7 +294,7 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 			st.Slots = append(st.Slots, slot)
 			addedPorts = append(addedPorts, extPort)
 		}
-		ensureStateFromService(st, svc, cfg, eqNow)
+		ensureStateFromService(st, svc, cfg, gwNow, eqNow)
 		if err := saveServiceState(st); err != nil {
 			for _, k := range writtenKeys {
 				_ = host.KVDelete(k)
@@ -225,9 +309,9 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 	if len(addedPorts) > 0 {
 		sort.Ints(addedPorts)
 		portsText := joinInts(addedPorts)
-		detail := fmt.Sprintf("自动随机分配 %d 个固定外部端口 (%s): %s", len(addedPorts), eq.PublicIP, portsText)
+		detail := fmt.Sprintf("[%s] 自动随机分配 %d 个固定外部端口 (%s): %s", gw.Name, len(addedPorts), eq.PublicIP, portsText)
 		host.Audit("nat.slots.allocate", "service", svc.ID, detail, "ok")
-		appendAuditLog(actorLabel, svc.ID, svc.Hostname, "分配固定端口", detail, "info")
+		appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "分配固定端口", detail, "info")
 	}
 	return len(addedPorts), nil
 }
@@ -249,14 +333,6 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	if slotID == "" {
 		return nil, errors.New("缺少端口槽位 ID")
 	}
-	fc, err := newFortiClient(cfg)
-	if err != nil {
-		return nil, err
-	}
-	intIP, err := SelectInternalIPv4(svc, cfg)
-	if err != nil {
-		return nil, err
-	}
 	proto, err := ValidateProtocol(TrimInput(input, "protocol"))
 	if err != nil {
 		return nil, err
@@ -267,26 +343,38 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	}
 	remark := SanitizeRemark(TrimInput(input, "remark"))
 
-	var updated *PortSlot
-	var extIPForLock string
 	st0, found, err := loadServiceState(svc.ID)
 	if err != nil || !found {
 		return nil, errors.New("未找到该服务器的固定端口记录")
 	}
-	for _, s := range st0.Slots {
-		if s.ID == slotID {
-			extIPForLock = s.ExtIP
+	var targetSlot *PortSlot
+	for i := range st0.Slots {
+		if st0.Slots[i].ID == slotID {
+			cp := st0.Slots[i]
+			targetSlot = &cp
 			break
 		}
 	}
-	if extIPForLock == "" {
+	if targetSlot == nil || targetSlot.ExtIP == "" {
 		return nil, errors.New("指定的固定端口槽位不存在")
 	}
+	gw, pools, err := resolveSlotGateway(cfg, svc, st0, targetSlot)
+	if err != nil {
+		return nil, err
+	}
+	fc, err := newFortiClientForGateway(gw)
+	if err != nil {
+		return nil, err
+	}
+	intIP, err := SelectInternalIPv4ForGateway(svc, cfg, gw)
+	if err != nil {
+		return nil, err
+	}
+	extIPForLock := targetSlot.ExtIP
+	extIntf, prefix, policyID := poolMetaForGatewayIP(pools, gw, extIPForLock)
 
-	pools := loadIPPools(cfg)
-	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, extIPForLock)
-
-	err = withPoolLock(extIPForLock, func() error {
+	var updated *PortSlot
+	err = withPoolLock(poolLockKey(gw.ID, extIPForLock), func() error {
 		st, found, err := loadServiceState(svc.ID)
 		if err != nil || !found {
 			return errors.New("未找到该服务器的固定端口记录")
@@ -302,7 +390,8 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 			return errors.New("指定的固定端口槽位不存在")
 		}
 		slot := st.Slots[idx]
-		eq := ResolveQuota(cfg, svc, loadPlanTiers(), st.Override, pools)
+		tiers := loadPlanTiers()
+		eq := ResolveQuotaForGateway(cfg, svc, gw, tiers, st.Override, pools)
 		if !eq.Enabled {
 			return errors.New(eq.DisabledReason)
 		}
@@ -404,6 +493,7 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 		}
 
 		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
+		slot.GatewayID = gw.ID
 		slot.Mapped = true
 		slot.Protocol = proto
 		slot.IntIP = intIP
@@ -413,7 +503,7 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 		slot.Remark = remark
 		slot.UpdatedAt = now
 		st.Slots[idx] = slot
-		ensureStateFromService(st, svc, cfg, eq)
+		ensureStateFromService(st, svc, cfg, gw, eq)
 		st.LastSyncAt = now
 		st.LastSyncOK = true
 		st.SyncError = ""
@@ -423,6 +513,7 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 		_ = savePortLease(&PortLeaseRecord{
 			ServiceID: svc.ID,
 			Hostname:  svc.Hostname,
+			GatewayID: gw.ID,
 			SlotID:    slot.ID,
 			Mapped:    true,
 			Protocol:  proto,
@@ -441,9 +532,9 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("绑定 %s %s:%d → %s:%d (%s)", ProtocolLabel(updated.Protocol), updated.ExtIP, updated.ExtPort, updated.IntIP, updated.IntPort, updated.Remark)
+	detail := fmt.Sprintf("[%s] 绑定 %s %s:%d → %s:%d (%s)", gw.Name, ProtocolLabel(updated.Protocol), updated.ExtIP, updated.ExtPort, updated.IntIP, updated.IntPort, updated.Remark)
 	host.Audit("nat.slot.bind", "service", svc.ID, detail, "ok")
-	appendAuditLog(actorLabel, svc.ID, svc.Hostname, "配置内网端口", detail, "success")
+	appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "配置内网端口", detail, "success")
 	return updated, nil
 }
 
@@ -459,29 +550,34 @@ func UnbindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff
 	if slotID == "" {
 		return nil, errors.New("缺少端口槽位 ID")
 	}
-	fc, err := newFortiClient(cfg)
-	if err != nil {
-		return nil, err
-	}
 	st0, found, err := loadServiceState(svc.ID)
 	if err != nil || !found {
 		return nil, errors.New("未找到该服务的端口槽位")
 	}
-	var targetExtIP string
-	for _, s := range st0.Slots {
-		if s.ID == slotID {
-			targetExtIP = s.ExtIP
+	var targetSlot *PortSlot
+	for i := range st0.Slots {
+		if st0.Slots[i].ID == slotID {
+			cp := st0.Slots[i]
+			targetSlot = &cp
 			break
 		}
 	}
-	if targetExtIP == "" {
+	if targetSlot == nil || targetSlot.ExtIP == "" {
 		return nil, errors.New("指定的端口槽位不存在")
 	}
-	pools := loadIPPools(cfg)
-	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, targetExtIP)
+	gw, pools, err := resolveSlotGateway(cfg, svc, st0, targetSlot)
+	if err != nil {
+		return nil, err
+	}
+	fc, err := newFortiClientForGatewayAllowDisabled(gw)
+	if err != nil {
+		return nil, err
+	}
+	targetExtIP := targetSlot.ExtIP
+	extIntf, prefix, policyID := poolMetaForGatewayIP(pools, gw, targetExtIP)
 
 	var cleared *PortSlot
-	err = withPoolLock(targetExtIP, func() error {
+	err = withPoolLock(poolLockKey(gw.ID, targetExtIP), func() error {
 		st, found, err := loadServiceState(svc.ID)
 		if err != nil || !found {
 			return errors.New("未找到该服务的端口槽位")
@@ -529,6 +625,7 @@ func UnbindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff
 		_ = savePortLease(&PortLeaseRecord{
 			ServiceID: svc.ID,
 			Hostname:  svc.Hostname,
+			GatewayID: gw.ID,
 			SlotID:    slot.ID,
 			Mapped:    false,
 			ExtIP:     slot.ExtIP,
@@ -542,9 +639,9 @@ func UnbindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("清空转发 %s:%d（固定外网端口已保留）", cleared.ExtIP, cleared.ExtPort)
+	detail := fmt.Sprintf("[%s] 清空转发 %s:%d（固定外网端口已保留）", gw.Name, cleared.ExtIP, cleared.ExtPort)
 	host.Audit("nat.slot.unbind", "service", svc.ID, detail, "ok")
-	appendAuditLog(actorLabel, svc.ID, svc.Hostname, "清空槽位转发", detail, "warning")
+	appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "清空槽位转发", detail, "warning")
 	return cleared, nil
 }
 
@@ -561,35 +658,41 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 	if err != nil || !found {
 		return nil, 0, errors.New("未找到该服务的端口槽位")
 	}
-	var targetExtIP string
-	for _, s := range st0.Slots {
-		if s.ID == slotID {
-			targetExtIP = s.ExtIP
+	var targetSlot *PortSlot
+	for i := range st0.Slots {
+		if st0.Slots[i].ID == slotID {
+			cp := st0.Slots[i]
+			targetSlot = &cp
 			break
 		}
 	}
-	if targetExtIP == "" {
+	if targetSlot == nil || targetSlot.ExtIP == "" {
 		return nil, 0, errors.New("指定的端口槽位不存在")
 	}
+	gw, pools, err := resolveSlotGateway(cfg, svc, st0, targetSlot)
+	if err != nil {
+		return nil, 0, err
+	}
+	reserved := gw.ReservedPortsMap()
 	if !reroll {
 		if newExtPort < 1 || newExtPort > 65535 {
 			return nil, 0, errors.New("外部公网端口必须是 1–65535 的整数")
 		}
-		if cfg.ReservedPorts[newExtPort] {
-			return nil, 0, fmt.Errorf("公网端口 %d 属于系统保留端口，禁止分配", newExtPort)
+		if reserved[newExtPort] {
+			return nil, 0, fmt.Errorf("公网端口 %d 属于网关「%s」系统保留端口，禁止分配", newExtPort, gw.Name)
 		}
 	}
 
 	var fc *FortiClient
-	if cfg.ReadyForAPI() == nil {
-		fc, _ = newFortiClient(cfg)
+	if gw.ReadyForAPI() == nil {
+		fc, _ = newFortiClientForGateway(gw)
 	}
-	pools := loadIPPools(cfg)
-	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, targetExtIP)
+	targetExtIP := targetSlot.ExtIP
+	extIntf, prefix, policyID := poolMetaForGatewayIP(pools, gw, targetExtIP)
 
 	var oldPort int
 	var updated *PortSlot
-	err = withPoolLock(targetExtIP, func() error {
+	err = withPoolLock(poolLockKey(gw.ID, targetExtIP), func() error {
 		st, found, err := loadServiceState(svc.ID)
 		if err != nil || !found {
 			return errors.New("未找到该服务的端口槽位")
@@ -616,12 +719,12 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 		if err != nil {
 			return err
 		}
-		for p := range collectFortiUsedPorts(cfg, slot.ExtIP) {
+		for p := range collectFortiUsedPortsForGateway(gw, slot.ExtIP) {
 			used[p] = true
 		}
 
 		if slot.Mapped && fc == nil {
-			return errors.New("当前槽位已开启飞塔转发，需先完善飞塔 API 连接配置后再更改外网端口")
+			return fmt.Errorf("当前槽位已开启飞塔转发，需先完善网关「%s」的 API 连接配置后再更改外网端口", gw.Name)
 		}
 
 		maxAttempts := 1
@@ -638,7 +741,7 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 			cand := newExtPort
 			if reroll {
 				var pErr error
-				cand, pErr = pickFreeExtPort(cfg, used, skip)
+				cand, pErr = pickFreeExtPortForGateway(gw, used, skip)
 				if pErr != nil {
 					return pErr
 				}
@@ -658,7 +761,7 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 				vipStatus = "disable"
 			}
 			intIP := slot.IntIP
-			if ipNow, iErr := SelectInternalIPv4(svc, cfg); iErr == nil {
+			if ipNow, iErr := SelectInternalIPv4ForGateway(svc, cfg, gw); iErr == nil {
 				intIP = ipNow
 			}
 			newBucket = slot.VIPGroup
@@ -735,6 +838,7 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 		lease := &PortLeaseRecord{
 			ServiceID: svc.ID,
 			Hostname:  svc.Hostname,
+			GatewayID: gw.ID,
 			SlotID:    slot.ID,
 			Mapped:    slot.Mapped,
 			Protocol:  slot.Protocol,
@@ -759,6 +863,7 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 			}
 		}
 
+		slot.GatewayID = gw.ID
 		slot.ExtPort = chosenPort
 		if slot.Mapped {
 			slot.VIPNames = newVIPNames
@@ -779,9 +884,9 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 	if err != nil {
 		return nil, 0, err
 	}
-	detail := fmt.Sprintf("管理员调整外网端口 %s:%d → %d", updated.ExtIP, oldPort, updated.ExtPort)
+	detail := fmt.Sprintf("[%s] 管理员调整外网端口 %s:%d → %d", gw.Name, updated.ExtIP, oldPort, updated.ExtPort)
 	host.Audit("nat.admin.extport", "service", svc.ID, detail, "ok")
-	appendAuditLog(staffLabel, svc.ID, svc.Hostname, "改外网端口", detail, "info")
+	appendAuditLogWithGw(staffLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "改外网端口", detail, "info")
 	return updated, oldPort, nil
 }
 
@@ -813,27 +918,29 @@ func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string
 	if err != nil {
 		return nil, err
 	}
-	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	eq := ResolveQuota(cfg, svc, tiers, st0.Override, pools)
+	gw, eq, _, err := resolveServiceContext(cfg, svc, st0)
+	if err != nil {
+		return nil, err
+	}
 	if eq.PublicIP == "" {
-		eq.PublicIP = cfg.NATPublicIP
+		eq.PublicIP = gw.NATPublicIP
 	}
 
+	reserved := gw.ReservedPortsMap()
 	customPort := 0
 	if extPortStr != "" {
 		p, err := strconv.Atoi(extPortStr)
 		if err != nil || p < 1 || p > 65535 {
 			return nil, errors.New("指定外网端口必须在 1–65535 之间")
 		}
-		if cfg.ReservedPorts[p] {
-			return nil, fmt.Errorf("公网端口 %d 属于系统保留端口，禁止分配", p)
+		if reserved[p] {
+			return nil, fmt.Errorf("公网端口 %d 属于网关「%s」系统保留端口，禁止分配", p, gw.Name)
 		}
 		customPort = p
 	}
 
 	var added *PortSlot
-	err = withPoolLock(eq.PublicIP, func() error {
+	err = withPoolLock(poolLockKey(gw.ID, eq.PublicIP), func() error {
 		st, _, err := loadServiceState(svc.ID)
 		if err != nil {
 			return err
@@ -842,12 +949,12 @@ func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string
 		if err != nil {
 			return err
 		}
-		for p := range collectFortiUsedPorts(cfg, eq.PublicIP) {
+		for p := range collectFortiUsedPortsForGateway(gw, eq.PublicIP) {
 			used[p] = true
 		}
 		extPort := customPort
 		if extPort == 0 {
-			extPort, err = pickFreeExtPort(cfg, used, nil)
+			extPort, err = pickFreeExtPortForGateway(gw, used, nil)
 			if err != nil {
 				return err
 			}
@@ -858,6 +965,7 @@ func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string
 		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
 		slot := PortSlot{
 			ID:          randomID("s"),
+			GatewayID:   gw.ID,
 			ExtIP:       eq.PublicIP,
 			ExtPort:     extPort,
 			Mapped:      false,
@@ -866,6 +974,7 @@ func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string
 		lease := PortLeaseRecord{
 			ServiceID: svc.ID,
 			Hostname:  svc.Hostname,
+			GatewayID: gw.ID,
 			SlotID:    slot.ID,
 			Mapped:    false,
 			ExtIP:     eq.PublicIP,
@@ -876,7 +985,7 @@ func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string
 			return err
 		}
 		st.Slots = append(st.Slots, slot)
-		ensureStateFromService(st, svc, cfg, eq)
+		ensureStateFromService(st, svc, cfg, gw, eq)
 		if err := saveServiceState(st); err != nil {
 			_ = host.KVDelete(portKVKey(eq.PublicIP, extPort))
 			return err
@@ -888,9 +997,9 @@ func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("管理员新增固定外网端口 %s:%d", added.ExtIP, added.ExtPort)
+	detail := fmt.Sprintf("[%s] 管理员新增固定外网端口 %s:%d", gw.Name, added.ExtIP, added.ExtPort)
 	host.Audit("nat.admin.slot_add", "service", svc.ID, detail, "ok")
-	appendAuditLog(staffLabel, svc.ID, svc.Hostname, "新增外网端口", detail, "success")
+	appendAuditLogWithGw(staffLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "新增外网端口", detail, "success")
 	return added, nil
 }
 
@@ -915,17 +1024,28 @@ func AdminDeleteSlot(cfg *Settings, svcID, hostname, staffLabel, slotID string) 
 		return nil, errors.New("指定的端口槽位不存在")
 	}
 
+	effGwID := strings.TrimSpace(target.GatewayID)
+	if effGwID == "" {
+		effGwID = strings.TrimSpace(st0.GatewayID)
+	}
+	if effGwID == "" {
+		effGwID = "default"
+	}
+	gw, ok := findGatewayByID(cfg, effGwID)
+	if !ok {
+		return nil, fmt.Errorf("未找到槽位所属飞塔网关 (%s)", effGwID)
+	}
 	var fc *FortiClient
 	if target.Mapped {
-		fc, err = newFortiClient(cfg)
+		fc, err = newFortiClientForGatewayAllowDisabled(gw)
 		if err != nil {
 			return nil, err
 		}
 	}
-	pools := loadIPPools(cfg)
-	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, target.ExtIP)
+	pools := loadIPPoolsForGateway(cfg, gw)
+	extIntf, prefix, policyID := poolMetaForGatewayIP(pools, gw, target.ExtIP)
 
-	err = withPoolLock(target.ExtIP, func() error {
+	err = withPoolLock(poolLockKey(gw.ID, target.ExtIP), func() error {
 		if target.Mapped && fc != nil {
 			for _, vn := range target.VIPNames {
 				if err := fc.RemoveVIPFromGroup(target.VIPGroup, target.ExtIP, extIntf, policyID, prefix, vn); err != nil {
@@ -956,9 +1076,9 @@ func AdminDeleteSlot(cfg *Settings, svcID, hostname, staffLabel, slotID string) 
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("管理员删除固定外网端口槽位 %s:%d", target.ExtIP, target.ExtPort)
+	detail := fmt.Sprintf("[%s] 管理员删除固定外网端口槽位 %s:%d", gw.Name, target.ExtIP, target.ExtPort)
 	host.Audit("nat.admin.slot_delete", "service", svcID, detail, "ok")
-	appendAuditLog(staffLabel, svcID, hostname, "删除外网槽位", detail, "warning")
+	appendAuditLogWithGw(staffLabel, svcID, hostname, gw.ID, gw.Name, "删除外网槽位", detail, "warning")
 	return target, nil
 }
 
@@ -978,11 +1098,9 @@ func AddWhitelistIP(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsS
 	if err != nil {
 		return err
 	}
-	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	eq := ResolveQuota(cfg, svc, tiers, st.Override, pools)
-	if !eq.Enabled {
-		return errors.New(eq.DisabledReason)
+	gw, eq, pools, err := resolveServiceContext(cfg, svc, st)
+	if err != nil {
+		return err
 	}
 	for _, existing := range st.Whitelist {
 		if existing == ip {
@@ -995,7 +1113,7 @@ func AddWhitelistIP(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsS
 	next := append([]string{}, st.Whitelist...)
 	next = append(next, ip)
 	sort.Strings(next)
-	return applyWhitelistUpdate(cfg, svc, actorLabel, next, eq, "添加白名单 IP: "+ip)
+	return applyWhitelistUpdate(cfg, svc, gw, pools, actorLabel, next, eq, "添加白名单 IP: "+ip)
 }
 
 // RemoveWhitelistIP removes one IP from the VM whitelist and re-syncs FortiGate src-filter (blackholing if empty).
@@ -1020,8 +1138,11 @@ func RemoveWhitelistIP(cfg *Settings, svc *sdk.Service, actorLabel, targetIP str
 	if !removed {
 		return errors.New("该 IP 不在当前白名单中")
 	}
-	eq := ResolveQuota(cfg, svc, loadPlanTiers(), st.Override, loadIPPools(cfg))
-	return applyWhitelistUpdate(cfg, svc, actorLabel, next, eq, "移除白名单 IP: "+targetIP)
+	gw, eq, pools, err := resolveServiceContext(cfg, svc, st)
+	if err != nil {
+		return err
+	}
+	return applyWhitelistUpdate(cfg, svc, gw, pools, actorLabel, next, eq, "移除白名单 IP: "+targetIP)
 }
 
 // ReplaceWhitelistIPs validates a comma/newline list of IPs and replaces the VM's whitelist atomically.
@@ -1036,9 +1157,9 @@ func ReplaceWhitelistIPs(cfg *Settings, svc *sdk.Service, actorLabel string, act
 	if err != nil {
 		return err
 	}
-	eq := ResolveQuota(cfg, svc, loadPlanTiers(), st.Override, loadIPPools(cfg))
-	if !eq.Enabled {
-		return errors.New(eq.DisabledReason)
+	gw, eq, pools, err := resolveServiceContext(cfg, svc, st)
+	if err != nil {
+		return err
 	}
 
 	seen := map[string]bool{}
@@ -1069,69 +1190,106 @@ func ReplaceWhitelistIPs(cfg *Settings, svc *sdk.Service, actorLabel string, act
 	} else {
 		detail += " -> 已清空并锁定"
 	}
-	return applyWhitelistUpdate(cfg, svc, actorLabel, parsed, eq, detail)
+	return applyWhitelistUpdate(cfg, svc, gw, pools, actorLabel, parsed, eq, detail)
 }
 
-func applyWhitelistUpdate(cfg *Settings, svc *sdk.Service, actorLabel string, next []string, eq EffectiveQuota, detail string) error {
-	var fc *FortiClient
+func applyWhitelistUpdate(cfg *Settings, svc *sdk.Service, gw *FortiGateway, pools []PublicIPPool, actorLabel string, next []string, eq EffectiveQuota, detail string) error {
 	stPre, _, err := loadServiceState(svc.ID)
 	if err != nil {
 		return err
 	}
-	if stPre.MappedCount() > 0 || cfg.ReadyForAPI() == nil {
-		fc, err = newFortiClient(cfg)
-		if err != nil && stPre.MappedCount() > 0 {
-			return err
+	clients := map[string]*FortiClient{}
+	gateways := map[string]*FortiGateway{gw.ID: gw}
+	poolsByGw := map[string][]PublicIPPool{gw.ID: pools}
+	getSlotTarget := func(slotGwID string) (*FortiClient, *FortiGateway, []PublicIPPool, error) {
+		effID := strings.TrimSpace(slotGwID)
+		if effID == "" {
+			effID = gw.ID
+		}
+		targetGw, ok := gateways[effID]
+		if !ok {
+			foundGw, exists := findGatewayByID(cfg, effID)
+			if !exists {
+				return nil, nil, nil, fmt.Errorf("未找到飞塔网关 %q", effID)
+			}
+			targetGw = foundGw
+			gateways[effID] = targetGw
+			poolsByGw[effID] = loadIPPoolsForGateway(cfg, targetGw)
+		}
+		if fc, exists := clients[effID]; exists {
+			return fc, targetGw, poolsByGw[effID], nil
+		}
+		fc, cErr := newFortiClientForGateway(targetGw)
+		if cErr != nil {
+			return nil, targetGw, poolsByGw[effID], cErr
+		}
+		clients[effID] = fc
+		return fc, targetGw, poolsByGw[effID], nil
+	}
+
+	if stPre.MappedCount() > 0 {
+		for _, s := range stPre.Slots {
+			if !s.Mapped {
+				continue
+			}
+			if _, _, _, err := getSlotTarget(s.GatewayID); err != nil {
+				return err
+			}
 		}
 	}
-	pools := loadIPPools(cfg)
+
 	return withPoolLock("svc:"+svc.ID, func() error {
 		st, _, err := loadServiceState(svc.ID)
 		if err != nil {
 			return err
 		}
-		ensureStateFromService(st, svc, cfg, eq)
+		ensureStateFromService(st, svc, cfg, gw, eq)
 		srcFilter := BuildSrcFilter(next, cfg.RequireWhitelistBeforeOpen)
 		vipStatus := "enable"
 		if st.Suspended || st.StatusSuspendedHint(svc) {
 			vipStatus = "disable"
 		}
 
-		if fc != nil {
-			for _, s := range st.Slots {
-				if !s.Mapped {
-					continue
-				}
-				extIntf, prefix, policyID := poolMetaForIP(pools, cfg, s.ExtIP)
-				intIP := s.IntIP
-				if st.InternalIP != "" {
-					intIP = st.InternalIP
-				}
-				for _, vn := range s.VIPNames {
-					uErr := fc.UpdateVIP(vn, map[string]any{
-						"src-filter": srcFilter,
-						"status":     vipStatus,
-					})
-					if errors.Is(uErr, errNotFound) {
-						pr := "tcp"
-						if strings.HasSuffix(vn, "-udp") {
-							pr = "udp"
-						}
-						uErr = fc.CreateVIP(vn, s.ExtIP, extIntf, pr, s.ExtPort, intIP, s.IntPort, srcFilter, vipStatus, s.Remark)
-						if uErr == nil {
-							grp := s.VIPGroup
-							if grp == "" {
-								grp = prefix
-							}
-							uErr = fc.AddVIPToGroup(grp, extIntf, policyID, vn)
-						}
+		for _, s := range st.Slots {
+			if !s.Mapped {
+				continue
+			}
+			fc, targetGw, targetPools, cErr := getSlotTarget(s.GatewayID)
+			if cErr != nil {
+				st.LastSyncOK = false
+				st.SyncError = cErr.Error()
+				_ = saveServiceState(st)
+				return cErr
+			}
+			extIntf, prefix, policyID := poolMetaForGatewayIP(targetPools, targetGw, s.ExtIP)
+			intIP := s.IntIP
+			if st.InternalIP != "" {
+				intIP = st.InternalIP
+			}
+			for _, vn := range s.VIPNames {
+				uErr := fc.UpdateVIP(vn, map[string]any{
+					"src-filter": srcFilter,
+					"status":     vipStatus,
+				})
+				if errors.Is(uErr, errNotFound) {
+					pr := "tcp"
+					if strings.HasSuffix(vn, "-udp") {
+						pr = "udp"
 					}
-					if uErr != nil {
-						st.LastSyncOK = false
-						st.SyncError = uErr.Error()
-						_ = saveServiceState(st)
-						return fmt.Errorf("下发白名单至飞塔 VIP %s 失败: %w", vn, uErr)
+					uErr = fc.CreateVIP(vn, s.ExtIP, extIntf, pr, s.ExtPort, intIP, s.IntPort, srcFilter, vipStatus, s.Remark)
+					if uErr == nil {
+						grp := s.VIPGroup
+						if grp == "" {
+							grp = prefix
+						}
+						uErr = fc.AddVIPToGroup(grp, extIntf, policyID, vn)
 					}
+				}
+				if uErr != nil {
+					st.LastSyncOK = false
+					st.SyncError = uErr.Error()
+					_ = saveServiceState(st)
+					return fmt.Errorf("下发白名单至飞塔 [%s] VIP %s 失败: %w", targetGw.Name, vn, uErr)
 				}
 			}
 		}
@@ -1148,7 +1306,7 @@ func applyWhitelistUpdate(cfg *Settings, svc *sdk.Service, actorLabel string, ne
 		if len(next) == 0 {
 			tone = "warning"
 		}
-		appendAuditLog(actorLabel, svc.ID, svc.Hostname, "更新白名单", detail, tone)
+		appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "更新白名单", detail, tone)
 		return nil
 	})
 }
@@ -1162,33 +1320,62 @@ func SyncServiceToFortiGate(cfg *Settings, svc *sdk.Service, actorLabel string) 
 	if err != nil {
 		return err
 	}
-	pools := loadIPPools(cfg)
-	eq := ResolveQuota(cfg, svc, loadPlanTiers(), st0.Override, pools)
-	if !eq.Enabled && st0.MappedCount() == 0 {
-		return errors.New(eq.DisabledReason)
+	gw, eq, pools, ctxErr := resolveServiceContext(cfg, svc, st0)
+	if ctxErr != nil && st0.MappedCount() == 0 {
+		return ctxErr
 	}
-	fc, err := newFortiClient(cfg)
-	if err != nil {
-		return err
+	if gw == nil {
+		gw, _ = findGatewayByID(cfg, st0.GatewayID)
+		if gw == nil {
+			return errors.New("未找到此实例所属飞塔网关")
+		}
+		pools = loadIPPoolsForGateway(cfg, gw)
 	}
+
 	return withPoolLock("svc:"+svc.ID, func() error {
 		st, _, err := loadServiceState(svc.ID)
 		if err != nil {
 			return err
 		}
-		ensureStateFromService(st, svc, cfg, eq)
+		ensureStateFromService(st, svc, cfg, gw, eq)
 		srcFilter := BuildSrcFilter(st.Whitelist, cfg.RequireWhitelistBeforeOpen)
 		vipStatus := "enable"
 		if st.Suspended || st.StatusSuspendedHint(svc) {
 			vipStatus = "disable"
 		}
+		clients := map[string]*FortiClient{}
+		gateways := map[string]*FortiGateway{gw.ID: gw}
+		poolsByGw := map[string][]PublicIPPool{gw.ID: pools}
 		synced := 0
 		for i := range st.Slots {
 			s := &st.Slots[i]
 			if !s.Mapped {
 				continue
 			}
-			extIntf, prefix, policyID := poolMetaForIP(pools, cfg, s.ExtIP)
+			effID := strings.TrimSpace(s.GatewayID)
+			if effID == "" {
+				effID = gw.ID
+			}
+			targetGw, ok := gateways[effID]
+			if !ok {
+				fgw, exists := findGatewayByID(cfg, effID)
+				if !exists {
+					return fmt.Errorf("槽位关联网关 (%s) 不存在", effID)
+				}
+				targetGw = fgw
+				gateways[effID] = targetGw
+				poolsByGw[effID] = loadIPPoolsForGateway(cfg, targetGw)
+			}
+			fc := clients[effID]
+			if fc == nil {
+				c, cErr := newFortiClientForGateway(targetGw)
+				if cErr != nil {
+					return cErr
+				}
+				fc = c
+				clients[effID] = fc
+			}
+			extIntf, prefix, policyID := poolMetaForGatewayIP(poolsByGw[effID], targetGw, s.ExtIP)
 			intIP := s.IntIP
 			if st.InternalIP != "" {
 				intIP = st.InternalIP
@@ -1234,17 +1421,24 @@ func SyncServiceToFortiGate(cfg *Settings, svc *sdk.Service, actorLabel string) 
 		if err := saveServiceState(st); err != nil {
 			return err
 		}
-		appendAuditLog(actorLabel, svc.ID, svc.Hostname, "同步飞塔", fmt.Sprintf("全量校对 %d 条激活映射", synced), "info")
+		appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "同步飞塔", fmt.Sprintf("全量校对 %d 条激活映射", synced), "info")
 		return nil
 	})
 }
 
-// RunHealthCheck probes FortiGate system status and VIP group bucket capacity.
-func RunHealthCheck(cfg *Settings) *FortiHealthSnapshot {
+// RunGatewayHealthCheck probes a specific FortiGate gateway for system status & bucket capacity.
+func RunGatewayHealthCheck(cfg *Settings, gw *FortiGateway) *FortiHealthSnapshot {
 	snap := &FortiHealthSnapshot{
 		CheckedAt: nowUTC().Format("2006-01-02 15:04:05 UTC"),
 	}
-	fc, err := newFortiClient(cfg)
+	if gw != nil {
+		snap.GatewayID = gw.ID
+		snap.GatewayName = gw.Name
+	} else {
+		snap.GatewayID = "default"
+		snap.GatewayName = "默认飞塔网关"
+	}
+	fc, err := newFortiClientForGateway(gw)
 	if err != nil {
 		snap.Error = err.Error()
 		saveHealthSnapshot(snap)
@@ -1272,7 +1466,7 @@ func RunHealthCheck(cfg *Settings) *FortiHealthSnapshot {
 			snap.ManagedVIPs++
 		}
 	}
-	_, summaries, bErr := fc.ChooseTargetBucket(cfg.VIPGrpPrefix, maxVIPsPerBucket)
+	_, summaries, bErr := fc.ChooseTargetBucket(gw.EffectiveVIPGrpPrefix(), maxVIPsPerBucket)
 	if bErr == nil {
 		snap.BucketSummaries = summaries
 	}
@@ -1281,81 +1475,183 @@ func RunHealthCheck(cfg *Settings) *FortiHealthSnapshot {
 	return snap
 }
 
-// ScanReconcile compares all active KV slot mappings against live FortiGate VIPs.
-func ScanReconcile(cfg *Settings) (*ReconcileReport, error) {
-	fc, err := newFortiClient(cfg)
-	if err != nil {
-		return nil, err
+// RunHealthCheck probes the default FortiGate gateway (backward-compatible wrapper).
+func RunHealthCheck(cfg *Settings) *FortiHealthSnapshot {
+	gw, ok := findGatewayByID(cfg, "default")
+	if !ok {
+		return RunGatewayHealthCheck(cfg, nil)
 	}
-	vips, err := fc.ListVIPs()
-	if err != nil {
-		return nil, err
-	}
-	live := make(map[string]FortiVIP, len(vips))
-	for _, v := range vips {
-		if strings.HasPrefix(v.Name, "idc-") && !strings.HasPrefix(v.Name, "idc-ph-") {
-			live[v.Name] = v
-		}
-	}
+	return RunGatewayHealthCheck(cfg, gw)
+}
 
+// RunAllHealthChecks probes every enabled configured FortiGate gateway.
+func RunAllHealthChecks(cfg *Settings) []*FortiHealthSnapshot {
+	gws := loadAllGateways(cfg)
+	out := make([]*FortiHealthSnapshot, 0, len(gws))
+	for i := range gws {
+		if !gws[i].Enabled {
+			continue
+		}
+		out = append(out, RunGatewayHealthCheck(cfg, &gws[i]))
+	}
+	return out
+}
+
+// ScanReconcile compares all active KV slot mappings against live FortiGate VIPs across all gateways.
+func ScanReconcile(cfg *Settings) (*ReconcileReport, error) {
+	return ScanReconcileAll(cfg)
+}
+
+// ScanReconcileAll compares all active KV slot mappings per gateway against live FortiGate VIPs.
+func ScanReconcileAll(cfg *Settings) (*ReconcileReport, error) {
+	gws := loadAllGateways(cfg)
 	states, err := loadAllServiceStates()
 	if err != nil {
 		return nil, err
 	}
-	expected := map[string]bool{}
-	rep := &ReconcileReport{
-		ScannedAt: nowUTC().Format("2006-01-02 15:04:05 UTC"),
+
+	type expectedVIP struct {
+		ServiceID string
+		Hostname  string
+		ExtPort   int
+		IntPort   int
+		Protocol  string
 	}
+	expectedByGw := map[string]map[string]expectedVIP{}
 	for _, st := range states {
 		for _, s := range st.Slots {
 			if !s.Mapped {
 				continue
 			}
+			gid := strings.TrimSpace(s.GatewayID)
+			if gid == "" {
+				gid = strings.TrimSpace(st.GatewayID)
+			}
+			if gid == "" {
+				gid = "default"
+			}
+			if expectedByGw[gid] == nil {
+				expectedByGw[gid] = map[string]expectedVIP{}
+			}
 			for _, vn := range s.VIPNames {
-				expected[vn] = true
-				if _, ok := live[vn]; ok {
-					rep.MatchedCount++
-				} else {
-					rep.MissingVIPs = append(rep.MissingVIPs, MissingVIPItem{
-						ServiceID: st.ServiceID,
-						Hostname:  st.Hostname,
-						VIPName:   vn,
-						ExtPort:   s.ExtPort,
-						IntPort:   s.IntPort,
-						Protocol:  s.Protocol,
-					})
+				expectedByGw[gid][vn] = expectedVIP{
+					ServiceID: st.ServiceID,
+					Hostname:  st.Hostname,
+					ExtPort:   s.ExtPort,
+					IntPort:   s.IntPort,
+					Protocol:  s.Protocol,
 				}
 			}
 		}
 	}
-	for name, v := range live {
-		if !expected[name] {
-			intIP := ""
-			if len(v.MappedIP) > 0 {
-				intIP = v.MappedIP[0].Range
+
+	rep := &ReconcileReport{
+		ScannedAt: nowUTC().Format("2006-01-02 15:04:05 UTC"),
+	}
+	var firstErr error
+	scannedSuccess := 0
+	for i := range gws {
+		gw := &gws[i]
+		if !gw.Enabled {
+			continue
+		}
+		fc, cErr := newFortiClientForGateway(gw)
+		if cErr != nil {
+			if firstErr == nil {
+				firstErr = cErr
 			}
-			rep.OrphanVIPs = append(rep.OrphanVIPs, OrphanVIPItem{
-				Name:    name,
-				ExtIP:   v.ExtIP,
-				ExtPort: v.ExtPort,
-				IntIP:   intIP,
-				IntPort: v.MappedPort,
-				Proto:   v.Protocol,
-			})
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("[%s] 未就绪: %s", gw.Name, cErr.Error()))
+			continue
+		}
+		vips, vErr := fc.ListVIPs()
+		if vErr != nil {
+			if firstErr == nil {
+				firstErr = vErr
+			}
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("[%s] 读取 VIP 失败: %s", gw.Name, vErr.Error()))
+			continue
+		}
+		scannedSuccess++
+		rep.GatewayCount++
+
+		live := make(map[string]FortiVIP, len(vips))
+		for _, v := range vips {
+			if strings.HasPrefix(v.Name, "idc-") && !strings.HasPrefix(v.Name, "idc-ph-") {
+				live[v.Name] = v
+			}
+		}
+		expMap := expectedByGw[gw.ID]
+		for vn, exp := range expMap {
+			if _, ok := live[vn]; ok {
+				rep.MatchedCount++
+			} else {
+				rep.MissingVIPs = append(rep.MissingVIPs, MissingVIPItem{
+					GatewayID:   gw.ID,
+					GatewayName: gw.Name,
+					ServiceID:   exp.ServiceID,
+					Hostname:    exp.Hostname,
+					VIPName:     vn,
+					ExtPort:     exp.ExtPort,
+					IntPort:     exp.IntPort,
+					Protocol:    exp.Protocol,
+				})
+			}
+		}
+		for name, v := range live {
+			if _, ok := expMap[name]; !ok {
+				intIP := ""
+				if len(v.MappedIP) > 0 {
+					intIP = v.MappedIP[0].Range
+				}
+				rep.OrphanVIPs = append(rep.OrphanVIPs, OrphanVIPItem{
+					GatewayID:   gw.ID,
+					GatewayName: gw.Name,
+					Name:        name,
+					ExtIP:       v.ExtIP,
+					ExtPort:     v.ExtPort,
+					IntIP:       intIP,
+					IntPort:     v.MappedPort,
+					Proto:       v.Protocol,
+				})
+			}
 		}
 	}
-	sort.Slice(rep.OrphanVIPs, func(i, j int) bool { return rep.OrphanVIPs[i].Name < rep.OrphanVIPs[j].Name })
-	sort.Slice(rep.MissingVIPs, func(i, j int) bool { return rep.MissingVIPs[i].VIPName < rep.MissingVIPs[i].VIPName })
+
+	if scannedSuccess == 0 && firstErr != nil {
+		return nil, firstErr
+	}
+
+	sort.Slice(rep.OrphanVIPs, func(i, j int) bool {
+		if rep.OrphanVIPs[i].GatewayID == rep.OrphanVIPs[j].GatewayID {
+			return rep.OrphanVIPs[i].Name < rep.OrphanVIPs[j].Name
+		}
+		return rep.OrphanVIPs[i].GatewayID < rep.OrphanVIPs[j].GatewayID
+	})
+	sort.Slice(rep.MissingVIPs, func(i, j int) bool {
+		if rep.MissingVIPs[i].GatewayID == rep.MissingVIPs[j].GatewayID {
+			return rep.MissingVIPs[i].VIPName < rep.MissingVIPs[j].VIPName
+		}
+		return rep.MissingVIPs[i].GatewayID < rep.MissingVIPs[j].GatewayID
+	})
 	saveReconcileReport(rep)
 	return rep, nil
 }
 
-// CleanupOrphanVIP removes one unmanaged idc-* VIP from FortiGate vipgrps and VIP table.
+// CleanupOrphanVIP removes one unmanaged idc-* VIP from default FortiGate (backward-compatible wrapper).
 func CleanupOrphanVIP(cfg *Settings, vipName, extIP, actorLabel string) error {
+	return CleanupOrphanVIPForGateway(cfg, "default", vipName, extIP, actorLabel)
+}
+
+// CleanupOrphanVIPForGateway removes one unmanaged idc-* VIP from a specific FortiGate vipgrps and VIP table.
+func CleanupOrphanVIPForGateway(cfg *Settings, gatewayID, vipName, extIP, actorLabel string) error {
 	if !strings.HasPrefix(vipName, "idc-") || strings.HasPrefix(vipName, "idc-ph-") {
 		return errors.New("仅允许清理插件托管前缀 idc-* 的孤儿 VIP")
 	}
-	fc, err := newFortiClient(cfg)
+	gw, ok := findGatewayByID(cfg, gatewayID)
+	if !ok {
+		return fmt.Errorf("未找到飞塔网关 (%s)", gatewayID)
+	}
+	fc, err := newFortiClientForGatewayAllowDisabled(gw)
 	if err != nil {
 		return err
 	}
@@ -1363,10 +1659,12 @@ func CleanupOrphanVIP(cfg *Settings, vipName, extIP, actorLabel string) error {
 	if err != nil {
 		return err
 	}
+	pools := loadIPPoolsForGateway(cfg, gw)
+	extIntf, prefix, policyID := poolMetaForGatewayIP(pools, gw, extIP)
 	for _, g := range grps {
 		for _, m := range g.Member {
 			if m.Name == vipName {
-				if err := fc.RemoveVIPFromGroup(g.Name, extIP, cfg.ExtInterface, cfg.InboundPolicyID, cfg.VIPGrpPrefix, vipName); err != nil {
+				if err := fc.RemoveVIPFromGroup(g.Name, extIP, extIntf, policyID, prefix, vipName); err != nil {
 					return err
 				}
 			}
@@ -1375,8 +1673,9 @@ func CleanupOrphanVIP(cfg *Settings, vipName, extIP, actorLabel string) error {
 	if err := fc.DeleteVIP(vipName); err != nil {
 		return err
 	}
-	host.Audit("nat.orphan.cleanup", "vip", vipName, "清理孤儿 VIP "+vipName, "ok")
-	appendAuditLog(actorLabel, "", "", "清理孤儿 VIP", vipName+" ("+extIP+")", "warning")
+	detail := fmt.Sprintf("[%s] 清理孤儿 VIP %s (%s)", gw.Name, vipName, extIP)
+	host.Audit("nat.orphan.cleanup", "vip", vipName, detail, "ok")
+	appendAuditLogWithGw(actorLabel, "", "", gw.ID, gw.Name, "清理孤儿 VIP", detail, "warning")
 	return nil
 }
 

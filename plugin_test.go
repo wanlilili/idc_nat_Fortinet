@@ -21,29 +21,37 @@ import (
 // ---- Stateful Mock FortiOS 7.4 REST Server ---------------------------------
 
 type mockFortiGate struct {
-	mu           sync.Mutex
-	vips         map[string]FortiVIP
-	vipgrps      map[string]*FortiVIPGroup
-	policyDst    map[int]map[string]bool
-	nextErr      error
-	failVIPProto string
-	failGroupAdd bool
-	calls        []string
+	mu            sync.Mutex
+	hostname      string
+	expectedToken string
+	vips          map[string]FortiVIP
+	vipgrps       map[string]*FortiVIPGroup
+	policyDst     map[int]map[string]bool
+	nextErr       error
+	failVIPProto  string
+	failGroupAdd  bool
+	calls         []string
 }
 
 func newMockFortiGate() *mockFortiGate {
+	return newMockFortiGateCustom("PVE-FGT-AUDIT", "vipgrp-nat-233", 20, "")
+}
+
+func newMockFortiGateCustom(hostname, vipgrpName string, policyID int, expectedToken string) *mockFortiGate {
 	return &mockFortiGate{
-		vips: map[string]FortiVIP{},
+		hostname:      hostname,
+		expectedToken: expectedToken,
+		vips:          map[string]FortiVIP{},
 		vipgrps: map[string]*FortiVIPGroup{
-			"vipgrp-nat-233": {
-				Name:      "vipgrp-nat-233",
+			vipgrpName: {
+				Name:      vipgrpName,
 				Interface: "port1",
 				Comments:  "default group",
 				Member:    []FortiNamedItem{},
 			},
 		},
 		policyDst: map[int]map[string]bool{
-			20: {"vipgrp-nat-233": true},
+			policyID: {vipgrpName: true},
 		},
 	}
 }
@@ -58,6 +66,9 @@ func (fg *mockFortiGate) HandleHTTP(method, rawURL string, headers map[string]st
 	defer fg.mu.Unlock()
 
 	if !strings.HasPrefix(headers["Authorization"], "Bearer ") {
+		return fg.jsonResp(401, map[string]any{"status": "error", "http_status": 401})
+	}
+	if fg.expectedToken != "" && headers["Authorization"] != "Bearer "+fg.expectedToken {
 		return fg.jsonResp(401, map[string]any{"status": "error", "http_status": 401})
 	}
 	if fg.nextErr != nil {
@@ -80,7 +91,7 @@ func (fg *mockFortiGate) HandleHTTP(method, rawURL string, headers map[string]st
 			"version": "v7.4.1",
 			"serial":  "FGVM-TEST-001",
 			"results": map[string]any{
-				"hostname":     "PVE-FGT-AUDIT",
+				"hostname":     fg.hostname,
 				"model_name":   "FortiGate",
 				"model_number": "VM64-KVM",
 			},
@@ -315,6 +326,7 @@ type fakeHost struct {
 	plans    []sdk.Plan
 	audits   []string
 	fg       *mockFortiGate
+	fgs      map[string]*mockFortiGate
 }
 
 func newFakeHost() *fakeHost {
@@ -323,10 +335,16 @@ func newFakeHost() *fakeHost {
 		locks:    map[string]string{},
 		services: map[string]*sdk.Service{},
 		fg:       newMockFortiGate(),
+		fgs:      map[string]*mockFortiGate{},
 	}
 }
 
 func (f *fakeHost) HTTP(method, rawURL string, headers map[string]string, body, _ string, _ int) (int, string, error) {
+	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+		if target, ok := f.fgs[strings.ToLower(u.Hostname())]; ok {
+			return target.HandleHTTP(method, rawURL, headers, body)
+		}
+	}
 	return f.fg.HandleHTTP(method, rawURL, headers, body)
 }
 
@@ -506,8 +524,17 @@ func TestManifestJSONStrict(t *testing.T) {
 	if err := dec.Decode(&m); err != nil {
 		t.Fatalf("plugin.json failed strict decoding: %v", err)
 	}
-	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.1.0" {
+	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.2.0" {
 		t.Fatalf("unexpected id/abi/version: %+v", m)
+	}
+	hasExtraURLs := false
+	for _, f := range m.Config {
+		if f.Key == "extra_fortigate_urls" && f.Type == "url" {
+			hasExtraURLs = true
+		}
+	}
+	if !hasExtraURLs {
+		t.Fatalf("expected extra_fortigate_urls url config field in v1.2.0 manifest")
 	}
 	if sdk.AnyHighRisk(m.Permissions) {
 		t.Fatalf("plugin must not require L3 high-risk permissions, got %v", m.Permissions)
@@ -1223,5 +1250,407 @@ func checkBlock(t *testing.T, b sdk.Block) {
 		for _, child := range tab.Blocks {
 			checkBlock(t, child)
 		}
+	}
+}
+
+func TestMultiGateway_Routing_Isolation_And_TokenAuth(t *testing.T) {
+	fh := setupEnv(t)
+	sdFg := newMockFortiGateCustom("FGT-SHANDONG", "vipgrp-nat-233", 20, "token-sd")
+	hkFg := newMockFortiGateCustom("FGT-HK", "vipgrp-hk", 30, "token-hk")
+	sgFg := newMockFortiGateCustom("FGT-SG", "vipgrp-sg", 40, "token-sg")
+	fh.fg = sdFg
+	fh.fgs["123.129.211.232"] = sdFg
+	fh.fgs["103.10.20.30"] = hkFg
+	fh.fgs["45.10.20.30"] = sgFg
+
+	// Register HK & SG PVE nodes and VMs.
+	fh.nodes = append(fh.nodes,
+		sdk.Node{ID: "node-hk", Name: "pve-hk-01", Host: "10.10.1.2", Location: "中国香港"},
+		sdk.Node{ID: "node-sg", Name: "pve-sg-01", Host: "10.20.1.2", Location: "Singapore BGP"},
+		sdk.Node{ID: "node-unbound", Name: "pve-other", Host: "10.30.1.2", Location: "Japan"},
+	)
+	svcHK := &sdk.Service{
+		ID:       "svc-hk-1",
+		UserID:   "u-hk",
+		Hostname: "hk-vm-01",
+		Status:   "active",
+		PlanID:   "plan-std",
+		PlanName: "基础 5端口",
+		IPv4:     []string{"100.64.200.18"},
+		Node:     sdk.Node{ID: "node-hk", Name: "pve-hk-01", Location: "中国香港"},
+		VMID:     201,
+	}
+	svcSG := &sdk.Service{
+		ID:       "svc-sg-1",
+		UserID:   "u-sg",
+		Hostname: "sg-vm-01",
+		Status:   "active",
+		PlanID:   "plan-pro",
+		PlanName: "高阶 10端口",
+		IPv4:     []string{"10.88.0.15"},
+		Node:     sdk.Node{ID: "node-sg", Name: "pve-sg-01", Location: "Singapore BGP"},
+		VMID:     301,
+	}
+	svcUnbound := &sdk.Service{
+		ID:       "svc-unbound-1",
+		UserID:   "u-ub",
+		Hostname: "jp-vm-01",
+		Status:   "active",
+		PlanID:   "plan-std",
+		IPv4:     []string{"100.64.100.99"},
+		Node:     sdk.Node{ID: "node-unbound", Name: "pve-other", Location: "Japan"},
+		VMID:     401,
+	}
+	fh.services[svcHK.ID] = svcHK
+	fh.services[svcSG.ID] = svcSG
+	fh.services[svcUnbound.ID] = svcUnbound
+
+	// Configure base config with Shandong default token and restricted nodes=["node-1"] (so JP is unbound).
+	cfgMap := baseTestConfig()
+	cfgMap["fortigate_token"] = "token-sd"
+	cfgMap["nodes"] = "node-1"
+
+	// 1. Admin creates HK gateway via gw_save (exact NodeID bind -> node-hk).
+	resp := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "gw_save",
+		Actor:  sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap,
+		Input: map[string]string{
+			"name":              "香港节点-飞塔",
+			"region":            "中国香港",
+			"url":               "https://103.10.20.30",
+			"token":             "token-hk",
+			"nat_public_ip":     "103.10.20.31",
+			"ext_interface":     "port1",
+			"vipgrp_prefix":     "vipgrp-hk",
+			"inbound_policy_id": "30",
+			"port_range":        "20000-20099",
+			"internal_cidr":     "100.64.200.0/22",
+			"node_ids":          "node-hk",
+			"enabled":           "true",
+		},
+	})
+	assertUIContract(t, resp)
+	if resp.Notice == nil || resp.Notice.Tone != "warning" {
+		t.Fatalf("expected warning prompting to copy extra URL into extra_fortigate_urls, got %+v", resp.Notice)
+	}
+
+	// 2. Admin creates SG gateway via gw_save (Location keyword match -> "Singapore").
+	resp = handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "gw_save",
+		Actor:  sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap,
+		Input: map[string]string{
+			"name":              "新加坡节点-飞塔",
+			"region":            "Singapore",
+			"url":               "https://45.10.20.30",
+			"token":             "token-sg",
+			"nat_public_ip":     "45.10.20.31",
+			"ext_interface":     "port1",
+			"vipgrp_prefix":     "vipgrp-sg",
+			"inbound_policy_id": "40",
+			"port_range":        "30000-30099",
+			"internal_cidr":     "10.88.0.0/24",
+			"locations":         "Singapore,SG",
+			"enabled":           "true",
+		},
+	})
+	assertUIContract(t, resp)
+
+	// Verify MissingExtraURLCSV reports both extra URLs until admin saves extra_fortigate_urls.
+	cfgParsed, err := parseSettings(cfgMap)
+	if err != nil {
+		t.Fatalf("parseSettings failed: %v", err)
+	}
+	gws := loadAllGateways(cfgParsed)
+	if len(gws) != 3 {
+		t.Fatalf("expected 3 gateways (default + hk + sg), got %d", len(gws))
+	}
+	unallowed := UnallowedGatewayURLs(cfgParsed, gws)
+	if len(unallowed) != 2 {
+		t.Fatalf("expected 2 unallowed URLs before extra_fortigate_urls is set, got %v", unallowed)
+	}
+	csvSuggestion := MissingExtraURLCSV(cfgParsed, gws)
+	if !strings.Contains(csvSuggestion, "https://103.10.20.30") || !strings.Contains(csvSuggestion, "https://45.10.20.30") {
+		t.Fatalf("unexpected CSV suggestion: %q", csvSuggestion)
+	}
+
+	// Simulate admin saving extra_fortigate_urls in plugin settings.
+	cfgMap["extra_fortigate_urls"] = csvSuggestion
+	cfgParsed, _ = parseSettings(cfgMap)
+	if rem := UnallowedGatewayURLs(cfgParsed, gws); len(rem) != 0 {
+		t.Fatalf("expected 0 unallowed URLs after setting extra_fortigate_urls, got %v", rem)
+	}
+
+	// 3. Edit HK gateway without re-entering token -> must keep token-hk intact!
+	hkID := gws[1].ID
+	resp = handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "gw_save",
+		Actor:  sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap,
+		Input: map[string]string{
+			"gw_id":             hkID,
+			"name":              "香港节点-飞塔-BGP",
+			"region":            "中国香港",
+			"url":               "https://103.10.20.30",
+			"token":             "", // left blank on edit
+			"nat_public_ip":     "103.10.20.31",
+			"ext_interface":     "port1",
+			"vipgrp_prefix":     "vipgrp-hk",
+			"inbound_policy_id": "30",
+			"port_range":        "20000-20099",
+			"internal_cidr":     "100.64.200.0/22",
+			"node_ids":          "node-hk",
+			"enabled":           "true",
+		},
+	})
+	assertUIContract(t, resp)
+	hkLoaded, ok := findGatewayByID(cfgParsed, hkID)
+	if !ok || hkLoaded.Token != "token-hk" || hkLoaded.Name != "香港节点-飞塔-BGP" {
+		t.Fatalf("expected blank-token edit to preserve token-hk and update name, got %+v", hkLoaded)
+	}
+
+	// 4. Provision all VMs: verify strict gateway isolation & port range/CIDR per region.
+	svcSD := fh.services["11111111-2222-3333-4444-555555555555"]
+	for _, s := range []*sdk.Service{svcSD, svcHK, svcSG} {
+		evResp := handle(&sdk.Request{
+			Kind:    sdk.KindEvent,
+			Event:   &sdk.Event{Name: sdk.EventServiceProvisioned},
+			Service: s,
+			Config:  cfgMap,
+		})
+		if evResp.Error != "" {
+			t.Fatalf("provision %s failed: %s", s.ID, evResp.Error)
+		}
+	}
+
+	stSD, _, _ := loadServiceState(svcSD.ID)
+	stHK, _, _ := loadServiceState(svcHK.ID)
+	stSG, _, _ := loadServiceState(svcSG.ID)
+	if stSD.GatewayID != "default" || stSD.PublicIP != "123.129.211.233" || stSD.InternalIP != "100.64.100.10" {
+		t.Fatalf("Shandong VM routed wrong: %+v", stSD)
+	}
+	if stHK.GatewayID != hkID || stHK.PublicIP != "103.10.20.31" || stHK.InternalIP != "100.64.200.18" {
+		t.Fatalf("HK VM routed wrong: %+v", stHK)
+	}
+	for _, sl := range stHK.Slots {
+		if sl.ExtPort < 20000 || sl.ExtPort > 20099 {
+			t.Fatalf("HK slot port %d outside HK port_range 20000-20099", sl.ExtPort)
+		}
+	}
+	if stSG.PublicIP != "45.10.20.31" || stSG.InternalIP != "10.88.0.15" || len(stSG.Slots) != 10 {
+		t.Fatalf("SG VM routed wrong (location match or pro quota): gw=%s ip=%s int=%s slots=%d", stSG.GatewayID, stSG.PublicIP, stSG.InternalIP, len(stSG.Slots))
+	}
+
+	// Unbound JP node must fail closed (client panel hidden, no slots created).
+	ubClient := handle(&sdk.Request{
+		Kind:    sdk.KindClientPanel,
+		Actor:   sdk.Actor{Type: "customer", ID: "u-ub"},
+		Service: svcUnbound,
+		Config:  cfgMap,
+	})
+	if !ubClient.Hidden {
+		t.Fatalf("expected unbound node client panel to remain Hidden, got %+v", ubClient)
+	}
+	if _, foundUB, _ := loadServiceState(svcUnbound.ID); foundUB {
+		t.Fatalf("unbound node must not allocate slots")
+	}
+
+	// 5. Bind one slot on Shandong & one slot on HK & one slot on SG -> verify VIPs land ONLY on the respective FortiGate!
+	bind := func(svc *sdk.Service, uid string, st *ServiceNATState, intPort string) {
+		r := handle(&sdk.Request{
+			Kind:    sdk.KindClientPanel,
+			Action:  "slot_bind",
+			Actor:   sdk.Actor{Type: "customer", ID: uid},
+			Service: svc,
+			Config:  cfgMap,
+			Input:   map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": intPort, "remark": "web"},
+		})
+		if r.UserError != "" {
+			t.Fatalf("bind %s failed: %s", svc.ID, r.UserError)
+		}
+	}
+	bind(svcSD, "u-1", stSD, "22")
+	bind(svcHK, "u-hk", stHK, "3389")
+	bind(svcSG, "u-sg", stSG, "80")
+
+	if len(sdFg.vips) != 1 || len(hkFg.vips) != 1 || len(sgFg.vips) != 1 {
+		t.Fatalf("expected strict 1 VIP per FortiGate mock, got sd=%d hk=%d sg=%d", len(sdFg.vips), len(hkFg.vips), len(sgFg.vips))
+	}
+	if len(hkFg.vipgrps["vipgrp-hk"].Member) != 1 {
+		t.Fatalf("expected HK VIP added to vipgrp-hk, got %+v", hkFg.vipgrps["vipgrp-hk"])
+	}
+	if len(sgFg.vipgrps["vipgrp-sg"].Member) != 1 {
+		t.Fatalf("expected SG VIP added to vipgrp-sg, got %+v", sgFg.vipgrps["vipgrp-sg"])
+	}
+
+	// 6. Token isolation test: corrupting HK token triggers HTTP 401 ONLY for HK without touching SD/SG.
+	hkGws := loadExtraGateways()
+	hkGws[0].Token = "wrong-token"
+	_ = saveExtraGateways(hkGws)
+	hkBadBind := handle(&sdk.Request{
+		Kind:    sdk.KindClientPanel,
+		Action:  "slot_bind",
+		Actor:   sdk.Actor{Type: "customer", ID: "u-hk"},
+		Service: svcHK,
+		Config:  cfgMap,
+		Input:   map[string]string{"slot_id": stHK.Slots[1].ID, "protocol": "tcp", "int_port": "443"},
+	})
+	if !strings.Contains(hkBadBind.UserError, "401") {
+		t.Fatalf("expected 401 error with wrong HK token, got %q", hkBadBind.UserError)
+	}
+	hkGws[0].Token = "token-hk"
+	_ = saveExtraGateways(hkGws)
+
+	// 7. gw_delete must fail while HK still manages svc-hk-1, then succeed after termination cleanup!
+	delBusy := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "gw_delete",
+		Actor:  sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap,
+		Input:  map[string]string{"gw_id": hkID},
+	})
+	if delBusy.UserError == "" {
+		t.Fatalf("expected gw_delete to block while instances remain on HK gateway")
+	}
+	termHK := handle(&sdk.Request{
+		Kind:    sdk.KindEvent,
+		Event:   &sdk.Event{Name: sdk.EventServiceTerminated},
+		Service: svcHK,
+		Config:  cfgMap,
+	})
+	if termHK.Error != "" {
+		t.Fatalf("terminate HK VM failed: %s", termHK.Error)
+	}
+	for vn := range hkFg.vips {
+		if !strings.HasPrefix(vn, "idc-ph-") {
+			t.Fatalf("expected all HK customer VIPs deleted on terminate, remaining=%v", vn)
+		}
+	}
+	delOK := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "gw_delete",
+		Actor:  sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap,
+		Input:  map[string]string{"gw_id": hkID},
+	})
+	assertUIContract(t, delOK)
+	if _, stillExists := findGatewayByID(cfgParsed, hkID); stillExists {
+		t.Fatalf("expected HK gateway deleted after instance cleanup")
+	}
+}
+
+func TestMultiGateway_Reconcile_OrphanCleanup_PlanAndServiceOverride(t *testing.T) {
+	fh := setupEnv(t)
+	sdFg := newMockFortiGateCustom("FGT-SHANDONG", "vipgrp-nat-233", 20, "token-sd")
+	hkFg := newMockFortiGateCustom("FGT-HK", "vipgrp-hk", 30, "token-hk")
+	fh.fg = sdFg
+	fh.fgs["123.129.211.232"] = sdFg
+	fh.fgs["103.10.20.30"] = hkFg
+
+	fh.nodes = append(fh.nodes, sdk.Node{ID: "node-hk", Name: "pve-hk-01", Location: "HK"})
+	svcHK := &sdk.Service{
+		ID:       "svc-hk-2",
+		UserID:   "u-hk2",
+		Hostname: "hk-vm-02",
+		Status:   "active",
+		PlanID:   "plan-std",
+		IPv4:     []string{"100.64.200.88"},
+		Node:     sdk.Node{ID: "node-hk", Name: "pve-hk-01", Location: "HK"},
+		VMID:     202,
+	}
+	fh.services[svcHK.ID] = svcHK
+
+	cfgMap := baseTestConfig()
+	cfgMap["fortigate_token"] = "token-sd"
+	cfgMap["extra_fortigate_urls"] = "https://103.10.20.30"
+
+	// Create HK gateway.
+	_ = handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "gw_save",
+		Actor:  sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap,
+		Input: map[string]string{
+			"name": "HK网关", "url": "https://103.10.20.30", "token": "token-hk",
+			"nat_public_ip": "103.10.20.31", "vipgrp_prefix": "vipgrp-hk", "inbound_policy_id": "30",
+			"node_ids": "node-hk", "internal_cidr": "100.64.200.0/22", "enabled": "true",
+		},
+	})
+	cfgParsed, _ := parseSettings(cfgMap)
+	hkGw := loadExtraGateways()[0]
+
+	// Inject one orphan VIP on HK FortiGate and test cluster-wide health check & reconcile.
+	hkFg.vips["idc-stale99-25000-tcp"] = FortiVIP{Name: "idc-stale99-25000-tcp", ExtIP: "103.10.20.31", ExtPort: "25000", MappedPort: "22", Protocol: "tcp", MappedIP: []FortiRangeEntry{{Range: "100.64.200.2"}}}
+	hkFg.vipgrps["vipgrp-hk"].Member = append(hkFg.vipgrps["vipgrp-hk"].Member, FortiNamedItem{Name: "idc-stale99-25000-tcp"})
+
+	hcResp := handle(&sdk.Request{Kind: sdk.KindAdminPage, Action: "health_check_all", Actor: sdk.Actor{Type: "staff"}, Config: cfgMap})
+	assertUIContract(t, hcResp)
+	if hcResp.Notice == nil || hcResp.Notice.Tone != "success" {
+		t.Fatalf("expected all-gateway health check success, got %+v", hcResp.Notice)
+	}
+
+	recResp := handle(&sdk.Request{Kind: sdk.KindAdminPage, Action: "reconcile_scan_all", Actor: sdk.Actor{Type: "staff"}, Config: cfgMap})
+	assertUIContract(t, recResp)
+	rep := loadReconcileReport()
+	if rep == nil || rep.GatewayCount != 2 || len(rep.OrphanVIPs) != 1 || rep.OrphanVIPs[0].GatewayID != hkGw.ID {
+		t.Fatalf("expected 1 orphan VIP tagged to %s across 2 gateways, got %+v", hkGw.ID, rep)
+	}
+
+	// Clean up HK orphan specifically on hkGw without touching default.
+	cleanResp := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "orphan_cleanup",
+		Actor:  sdk.Actor{Type: "staff"},
+		Config: cfgMap,
+		Input:  map[string]string{"gateway_id": hkGw.ID, "vip_name": "idc-stale99-25000-tcp", "ext_ip": "103.10.20.31"},
+	})
+	assertUIContract(t, cleanResp)
+	if _, still := hkFg.vips["idc-stale99-25000-tcp"]; still {
+		t.Fatalf("expected HK orphan VIP deleted")
+	}
+
+	// Test pool_add on HK gateway + admin_service_panel + client_panel contract.
+	poolAdd := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "pool_add",
+		Actor:  sdk.Actor{Type: "staff"},
+		Config: cfgMap,
+		Input:  map[string]string{"gateway_id": hkGw.ID, "ip": "103.10.20.32", "vipgrp_prefix": "vipgrp-hk-32", "policy_id": "31"},
+	})
+	assertUIContract(t, poolAdd)
+	if len(loadIPPoolsForGateway(cfgParsed, &hkGw)) != 2 {
+		t.Fatalf("expected 2 IP pools scoped to HK gateway")
+	}
+
+	// Provision HK VM, render admin service panel & client panel, verify UI contract and override guard.
+	admSvcResp := handle(&sdk.Request{Kind: sdk.KindAdminServicePanel, Service: svcHK, Actor: sdk.Actor{Type: "staff"}, Config: cfgMap})
+	assertUIContract(t, admSvcResp)
+	cliResp := handle(&sdk.Request{Kind: sdk.KindClientPanel, Service: svcHK, Actor: sdk.Actor{Type: "customer", ID: "u-hk2"}, Config: cfgMap})
+	assertUIContract(t, cliResp)
+	if cliResp.Data["gateway_id"] != hkGw.ID || cliResp.Data["public_ip"] != "103.10.20.31" {
+		t.Fatalf("expected client panel bound to HK gateway, got %v", cliResp.Data)
+	}
+
+	// Staff must be blocked from switching gateway_id while slots already exist.
+	badSwitch := handle(&sdk.Request{
+		Kind:    sdk.KindAdminServicePanel,
+		Action:  "admin_override",
+		Service: svcHK,
+		Actor:   sdk.Actor{Type: "staff"},
+		Config:  cfgMap,
+		Input:   map[string]string{"port_quota": "5", "whitelist_quota": "3", "gateway_id": "default"},
+	})
+	if badSwitch.UserError == "" {
+		t.Fatalf("expected UserError blocking live gateway switch while slots remain")
+	}
+
+	// Render every admin tab cleanly under multi-gateway data.
+	for _, tab := range []string{"overview", "gateways", "plans", "ledger", "pools"} {
+		r := handle(&sdk.Request{Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff"}, Config: cfgMap, Input: map[string]string{"tab": tab}})
+		assertUIContract(t, r)
 	}
 }

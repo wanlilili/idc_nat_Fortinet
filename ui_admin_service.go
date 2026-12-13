@@ -167,6 +167,12 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 		if err1 != nil || err2 != nil || ports < 0 || ports > 1000 || wl < 0 || wl > 200 {
 			return &sdk.Response{UserError: "端口上限需在 0–1000，白名单上限需在 0–200"}
 		}
+		gwID := TrimInput(req.Input, "gateway_id")
+		if gwID != "" {
+			if _, ok := findGatewayByID(cfg, gwID); !ok {
+				return &sdk.Response{UserError: "指定的飞塔网关不存在"}
+			}
+		}
 		pubIP := TrimInput(req.Input, "public_ip")
 		if pubIP != "" {
 			norm, err := ValidatePublicIPv4(pubIP)
@@ -179,10 +185,17 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
+		if gwID != "" && len(st.Slots) > 0 {
+			curGwID := emptyFallback(st.GatewayID, "default")
+			if gwID != curGwID {
+				return &sdk.Response{UserError: "该实例已有固定外网端口槽位，请先点击「清空全部槽位」释放旧防火墙上的规则，再更换所属飞塔网关"}
+			}
+		}
 		st.Override = &QuotaOverride{
 			Disabled:       disabled,
 			PortQuota:      ports,
 			WhitelistQuota: wl,
+			GatewayID:      gwID,
 			PublicIP:       pubIP,
 			UpdatedBy:      staffLabel,
 			UpdatedAt:      nowUTC().Format("2006-01-02 15:04:05 UTC"),
@@ -191,9 +204,9 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 			return &sdk.Response{UserError: err.Error()}
 		}
 		added, _ := EnsureServiceSlots(cfg, svc, staffLabel)
-		desc := fmt.Sprintf("特批 %d端口 / %d白名单 disabled=%v", ports, wl, disabled)
+		desc := fmt.Sprintf("特批 %d端口 / %d白名单 gw=%s disabled=%v", ports, wl, emptyFallback(gwID, "auto"), disabled)
 		host.Audit("nat.service.override", "service", svc.ID, desc, "ok")
-		appendAuditLog(staffLabel, svc.ID, svc.Hostname, "单机特批配额", desc, "info")
+		appendAuditLogWithGw(staffLabel, svc.ID, svc.Hostname, gwID, gwID, "单机特批配额", desc, "info")
 		msg := "已保存该实例专属配额覆盖"
 		if added > 0 {
 			msg = fmt.Sprintf("已保存特批配额并自动补齐 %d 个固定外部端口", added)
@@ -233,24 +246,58 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 	if err != nil {
 		return &sdk.Response{UserError: err.Error()}
 	}
+	gws := loadAllGateways(cfg)
 	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	eq := ResolveQuota(cfg, svc, tiers, st.Override, pools)
+	gw, eq, pools, ctxErr := resolveServiceContext(cfg, svc, st)
+	if gw == nil && st.GatewayID != "" {
+		if fGw, ok := findGatewayByID(cfg, st.GatewayID); ok {
+			gw = fGw
+			pools = loadIPPoolsForGateway(cfg, gw)
+			eq = ResolveQuotaForGateway(cfg, svc, gw, tiers, st.Override, pools)
+		}
+	}
+	if pools == nil {
+		pools = loadIPPools(cfg)
+	}
 
 	intIPDisplay := "未识别"
-	if ip, err := SelectInternalIPv4(svc, cfg); err == nil {
+	if ip, err := SelectInternalIPv4ForGateway(svc, cfg, gw); err == nil {
 		intIPDisplay = ip
+	} else if st.InternalIP != "" {
+		intIPDisplay = st.InternalIP
 	}
 
-	poolOpts := []sdk.SelectOption{{Value: "", Label: "默认入口 (" + cfg.NATPublicIP + ")"}}
-	for _, p := range pools {
-		poolOpts = append(poolOpts, sdk.SelectOption{Value: p.IP, Label: p.IP})
+	gwOpts := []sdk.SelectOption{{Value: "", Label: "自动按计算节点 / 地域匹配"}}
+	gwMap := map[string]FortiGateway{}
+	for _, g := range gws {
+		gwMap[g.ID] = g
+		gwOpts = append(gwOpts, sdk.SelectOption{Value: g.ID, Label: fmt.Sprintf("%s (%s)", g.Name, g.NATPublicIP)})
 	}
+
+	allPools := loadIPPools(cfg)
+	poolOpts := []sdk.SelectOption{{Value: "", Label: "跟随所属飞塔默认入口"}}
+	seenPoolIP := map[string]bool{}
+	for _, g := range gws {
+		if g.NATPublicIP != "" && !seenPoolIP[g.NATPublicIP] {
+			seenPoolIP[g.NATPublicIP] = true
+			poolOpts = append(poolOpts, sdk.SelectOption{Value: g.NATPublicIP, Label: fmt.Sprintf("%s (%s 主入口)", g.NATPublicIP, g.Name)})
+		}
+	}
+	for _, p := range allPools {
+		if !seenPoolIP[p.IP] {
+			seenPoolIP[p.IP] = true
+			gTitle := emptyFallback(gwMap[emptyFallback(p.GatewayID, "default")].Name, p.GatewayID)
+			poolOpts = append(poolOpts, sdk.SelectOption{Value: p.IP, Label: fmt.Sprintf("%s (%s)", p.IP, gTitle)})
+		}
+	}
+
+	curGwOverride := ""
 	curPubOverride := ""
 	curDis := "false"
 	curPorts := eq.PortQuota
 	curWL := eq.WhitelistQuota
 	if st.Override != nil {
+		curGwOverride = st.Override.GatewayID
 		curPubOverride = st.Override.PublicIP
 		if st.Override.Disabled {
 			curDis = "true"
@@ -261,19 +308,24 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 
 	overrideModal := &sdk.ModalSpec{
 		Title:       "调整单台实例 NAT 配额 · " + svc.Hostname,
-		Description: "提高固定端口配额后系统会自动补随差额；外部端口仍可在本页逐行修改。",
+		Description: "提高固定端口配额后系统会自动补随差额；已有固定槽位时更换飞塔网关需先清空全部槽位。",
 		SubmitLabel: "保存单机覆盖",
 		Fields: []sdk.FormField{
 			{Key: "disabled", Label: "禁止该实例使用 NAT 面板", Type: "bool", Value: curDis},
 			{Key: "port_quota", Label: "固定外部端口数上限", Type: "number", Value: strconv.Itoa(curPorts), Required: true},
 			{Key: "whitelist_quota", Label: "源 IP 白名单上限", Type: "number", Value: strconv.Itoa(curWL), Required: true},
+			{Key: "gateway_id", Label: "指定所属飞塔网关", Type: "select", Value: curGwOverride, Options: gwOpts},
 			{Key: "public_ip", Label: "指定专属公网入口 IP", Type: "select", Value: curPubOverride, Options: poolOpts},
 		},
 	}
 
+	minP, maxP := cfg.PortMin, cfg.PortMax
+	if gw != nil {
+		minP, maxP = gw.EffectivePortRange()
+	}
 	addSlotModal := &sdk.ModalSpec{
 		Title:       "管理员新增固定外网端口槽位 · " + svc.Hostname,
-		Description: "可从端口池随机分配一个空闲外网端口，或手动指定确切外网端口号。",
+		Description: "可从所属飞塔端口池随机分配一个空闲外网端口，或手动指定确切外网端口号。",
 		SubmitLabel: "确认添加槽位",
 		Fields: []sdk.FormField{
 			{
@@ -283,7 +335,7 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 				Value:    "auto",
 				Required: true,
 				Options: []sdk.SelectOption{
-					{Value: "auto", Label: fmt.Sprintf("从 %d–%d 随机分配空闲端口", cfg.PortMin, cfg.PortMax)},
+					{Value: "auto", Label: fmt.Sprintf("从 %d–%d 随机分配空闲端口", minP, maxP)},
 					{Value: "custom", Label: "管理员手动指定外网端口号"},
 				},
 			},
@@ -299,10 +351,11 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 
 	addWLModal := buildAddWhitelistModal(eq, len(st.Whitelist))
 
+	apiReady := gw != nil && gw.ReadyForAPI() == nil
 	var topBtns []sdk.Button
 	topBtns = append(topBtns,
-		sdk.Button{Label: "新增外网端口槽位", Action: "admin_slot_add", Style: "primary", Modal: addSlotModal},
-		sdk.Button{Label: "按配额补齐槽位", Action: "admin_ensure_slots", Style: "secondary"},
+		sdk.Button{Label: "新增外网端口槽位", Action: "admin_slot_add", Style: "primary", Modal: addSlotModal, Disabled: gw == nil, DisabledReason: eq.DisabledReason},
+		sdk.Button{Label: "按配额补齐槽位", Action: "admin_ensure_slots", Style: "secondary", Disabled: gw == nil, DisabledReason: eq.DisabledReason},
 		sdk.Button{Label: "调整单机配额", Action: "admin_override", Style: "secondary", Modal: overrideModal},
 	)
 	if len(st.Slots) > 0 {
@@ -313,7 +366,7 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 			ConfirmInput: "REROLL",
 		})
 	}
-	if cfg.ReadyForAPI() == nil && st.MappedCount() > 0 {
+	if apiReady && st.MappedCount() > 0 {
 		topBtns = append(topBtns, sdk.Button{Label: "强刷飞塔同步", Action: "svc_sync", Style: "secondary"})
 	}
 	if st.Override != nil {
@@ -328,22 +381,38 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 		})
 	}
 
+	gwDisplay := "未绑定飞塔网关"
+	gwTone := "warning"
+	if gw != nil {
+		gwDisplay = fmt.Sprintf("%s (%s)", gw.Name, emptyFallback(gw.URL, "未配URL"))
+		gwTone = boolTone(apiReady)
+	}
 	kvSummary := []sdk.KV{
+		{Label: "所属飞塔网关", Value: gwDisplay, Tone: gwTone},
 		{Label: "当前生效档位", Value: emptyFallback(eq.TierLabel, eq.DisabledReason), Tone: boolTone(eq.Enabled)},
-		{Label: "公网 NAT 入口", Value: eq.PublicIP, Mono: true},
-		{Label: "内网 IPv4 / 组", Value: intIPDisplay + " / " + eq.VIPGrpPrefix, Mono: true},
+		{Label: "公网 NAT 入口", Value: emptyFallback(eq.PublicIP, "未配置"), Mono: true},
+		{Label: "内网 IPv4 / 组", Value: intIPDisplay + " / " + emptyFallback(eq.VIPGrpPrefix, "-"), Mono: true},
 		{Label: "固定槽位 / 启用映射 / 白名单", Value: fmt.Sprintf("%d/%d 槽 · %d 已映射 · %d/%d IP", len(st.Slots), eq.PortQuota, st.MappedCount(), len(st.Whitelist), eq.WhitelistQuota)},
 	}
 	if len(svc.IPv6) > 0 {
 		kvSummary = append(kvSummary, sdk.KV{Label: "分配公网 IPv6", Value: strings.Join(svc.IPv6, ", "), Mono: true})
 	}
 
-	adminSlotsBlocks := buildAdminServiceSlotsBlocks(cfg, svc, st)
+	adminSlotsBlocks := buildAdminServiceSlotsBlocks(cfg, svc, st, apiReady)
 
-	blocks := []sdk.Block{
-		{Type: "kv", Title: "管理员运维视图 · 固定外网端口与内网映射控制", Items: kvSummary},
-		{Type: "actions", Buttons: topBtns},
-		{
+	blocks := []sdk.Block{}
+	if ctxErr != nil && gw == nil {
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "warning",
+			Title: "当前计算节点未绑定可用飞塔网关",
+			Text:  ctxErr.Error() + "。可前往「多飞塔网关」将节点绑定到对应飞塔，或点击「调整单机配额」显式指定。",
+		})
+	}
+	blocks = append(blocks,
+		sdk.Block{Type: "kv", Title: "管理员运维视图 · 固定外网端口与内网映射控制", Items: kvSummary},
+		sdk.Block{Type: "actions", Buttons: topBtns},
+		sdk.Block{
 			Type:      "tabs",
 			ActiveTab: emptyFallback(activeTab, "ports"),
 			Tabs: []sdk.TabSpec{
@@ -363,7 +432,7 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 				},
 			},
 		},
-	}
+	)
 
 	return &sdk.Response{
 		Blocks: blocks,
@@ -372,17 +441,16 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 	}
 }
 
-func buildAdminServiceSlotsBlocks(cfg *Settings, svc *sdk.Service, st *ServiceNATState) []sdk.Block {
+func buildAdminServiceSlotsBlocks(cfg *Settings, svc *sdk.Service, st *ServiceNATState, apiReady bool) []sdk.Block {
 	if len(st.Slots) == 0 {
 		return []sdk.Block{{
 			Type:  "callout",
 			Tone:  "info",
 			Title: "当前尚未生成固定端口槽位",
-			Text:  "点击上方「按配额补齐槽位」即可立即从端口池随机分配对应套餐数量的外网端口。",
+			Text:  "点击上方「按配额补齐槽位」即可立即从所属飞塔端口池随机分配对应套餐数量的外网端口。",
 		}}
 	}
 
-	apiReady := cfg.ReadyForAPI() == nil
 	rows := make([]sdk.Row, 0, len(st.Slots))
 	for i, s := range st.Slots {
 		extAddr := fmt.Sprintf("%s:%d", s.ExtIP, s.ExtPort)

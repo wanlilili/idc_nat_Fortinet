@@ -103,23 +103,27 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 	if err != nil {
 		return &sdk.Response{UserError: "读取 NAT 状态失败：" + err.Error()}
 	}
-	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	eq := ResolveQuota(cfg, svc, tiers, st.Override, pools)
+	gw, eq, _, _ := resolveServiceContext(cfg, svc, st)
+	if gw == nil && st.GatewayID != "" {
+		if fGw, ok := findGatewayByID(cfg, st.GatewayID); ok {
+			gw = fGw
+			eq = ResolveQuotaForGateway(cfg, svc, gw, loadPlanTiers(), st.Override, loadIPPoolsForGateway(cfg, gw))
+		}
+	}
 
-	// Hide cleanly on non-NAT plans unless slots remain.
+	// Hide cleanly on non-NAT plans/nodes unless slots remain.
 	if !eq.Enabled && len(st.Slots) == 0 && len(st.Whitelist) == 0 {
 		return &sdk.Response{Hidden: true}
 	}
 
 	intIPDisplay := "待分配"
-	if ip, err := SelectInternalIPv4(svc, cfg); err == nil {
+	if ip, err := SelectInternalIPv4ForGateway(svc, cfg, gw); err == nil {
 		intIPDisplay = ip
 	} else if st.InternalIP != "" {
 		intIPDisplay = st.InternalIP
 	}
 
-	apiReady := cfg.ReadyForAPI() == nil
+	apiReady := gw != nil && gw.ReadyForAPI() == nil
 	isActive := strings.EqualFold(svc.Status, "active") && !st.Suspended
 
 	mappedCount := st.MappedCount()
@@ -146,6 +150,13 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 	}
 
 	badges := []string{"固定随机公网端口", "仅可修改内网端口"}
+	if gw != nil {
+		if gw.Region != "" {
+			badges = append(badges, "网关区域: "+gw.Region)
+		} else if gw.Name != "" {
+			badges = append(badges, "网关: "+gw.Name)
+		}
+	}
 	if len(svc.IPv6) > 0 {
 		badges = append(badges, "公网 IPv6 直连: "+svc.IPv6[0])
 	}
@@ -291,6 +302,8 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 		Notice: notice,
 		Audit:  audit,
 		Data: map[string]any{
+			"gateway_id":      eq.GatewayID,
+			"gateway_name":    eq.GatewayName,
 			"public_ip":       eq.PublicIP,
 			"internal_ip":     intIPDisplay,
 			"port_quota":      eq.PortQuota,
@@ -588,6 +601,7 @@ func buildClientConnectTab(svc *sdk.Service, st *ServiceNATState, eq EffectiveQu
 	var blocks []sdk.Block
 
 	kvItems := []sdk.KV{
+		{Label: "所属防御网关", Value: emptyFallback(eq.GatewayName, "默认飞塔网关")},
 		{Label: "NAT 公网入口 IPv4", Value: eq.PublicIP, Mono: true, Tone: "info"},
 		{Label: "虚拟机内网 IPv4", Value: intIPDisplay, Mono: true},
 		{Label: "固定分配端口数", Value: fmt.Sprintf("%d 个（已启用 %d 个）", len(st.Slots), st.MappedCount()), Tone: "success"},

@@ -10,39 +10,45 @@ import (
 )
 
 const (
-	kvSvcPrefix    = "svc:"
-	kvPortPrefix   = "port:"
-	kvKeyPlanTiers = "cfg:plan_tiers"
-	kvKeyIPPools   = "cfg:ip_pools"
-	kvKeyHealth    = "obs:health"
-	kvKeyAuditLog  = "obs:audit"
-	kvKeySyncCache = "obs:reconcile"
+	kvSvcPrefix       = "svc:"
+	kvPortPrefix      = "port:"
+	kvKeyPlanTiers    = "cfg:plan_tiers"
+	kvKeyIPPools      = "cfg:ip_pools"
+	kvKeyGateways     = "cfg:gateways"
+	kvKeyDefaultGw    = "cfg:gw_default_meta"
+	kvKeyHealth       = "obs:health"
+	kvKeyHealthMap    = "obs:health_map"
+	kvKeyAuditLog     = "obs:audit"
+	kvKeySyncCache    = "obs:reconcile"
 )
 
-// QuotaOverride lets staff override a single VM's quotas or pinned public NAT IP.
+// QuotaOverride lets staff override a single VM's quotas, pinned gateway, or pinned public NAT IP.
 type QuotaOverride struct {
 	Disabled       bool   `json:"disabled,omitempty"`
 	PortQuota      int    `json:"port_quota"`
 	WhitelistQuota int    `json:"whitelist_quota"`
+	GatewayID      string `json:"gateway_id,omitempty"`
 	PublicIP       string `json:"public_ip,omitempty"`
 	UpdatedBy      string `json:"updated_by,omitempty"`
 	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
-// PlanTierRule binds a billing Plan ID to a specific NAT tier in Admin Workbench.
+// PlanTierRule binds a billing Plan ID to a specific NAT tier (and optional gateway) in Admin Workbench.
 type PlanTierRule struct {
 	PlanID         string `json:"plan_id"`
 	PlanName       string `json:"plan_name,omitempty"`
 	PortQuota      int    `json:"port_quota"`
 	WhitelistQuota int    `json:"whitelist_quota"`
+	GatewayID      string `json:"gateway_id,omitempty"`
 	PublicIP       string `json:"public_ip,omitempty"`
 	Label          string `json:"label,omitempty"`
 	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
-// PublicIPPool represents one configurable public IPv4 NAT ingress IP on FortiGate.
+// PublicIPPool represents one configurable public IPv4 NAT ingress IP on a specific FortiGate.
 type PublicIPPool struct {
 	IP           string `json:"ip"`
+	GatewayID    string `json:"gateway_id,omitempty"`
 	ExtInterface string `json:"ext_interface"`
 	VIPGrpPrefix string `json:"vipgrp_prefix"`
 	PolicyID     int    `json:"policy_id"`
@@ -55,6 +61,7 @@ type PublicIPPool struct {
 // may alter ExtIP / ExtPort or add/remove slots.
 type PortSlot struct {
 	ID          string   `json:"id"`
+	GatewayID   string   `json:"gateway_id,omitempty"`
 	ExtIP       string   `json:"ext_ip"`
 	ExtPort     int      `json:"ext_port"`
 	Mapped      bool     `json:"mapped"`
@@ -91,6 +98,8 @@ type ServiceNATState struct {
 	UserEmail      string              `json:"user_email,omitempty"`
 	PlanID         string              `json:"plan_id,omitempty"`
 	PlanName       string              `json:"plan_name,omitempty"`
+	GatewayID      string              `json:"gateway_id,omitempty"`
+	GatewayName    string              `json:"gateway_name,omitempty"`
 	InternalIP     string              `json:"internal_ip,omitempty"`
 	PublicIP       string              `json:"public_ip,omitempty"`
 	Suspended      bool                `json:"suspended,omitempty"`
@@ -156,6 +165,7 @@ func (st *ServiceNATState) migrateLegacyMappings() {
 type PortLeaseRecord struct {
 	ServiceID string   `json:"service_id"`
 	Hostname  string   `json:"hostname,omitempty"`
+	GatewayID string   `json:"gateway_id,omitempty"`
 	SlotID    string   `json:"slot_id"`
 	Mapped    bool     `json:"mapped"`
 	Protocol  string   `json:"protocol,omitempty"`
@@ -170,6 +180,8 @@ type PortLeaseRecord struct {
 
 // FortiHealthSnapshot caches the latest FortiGate connectivity & capacity probe.
 type FortiHealthSnapshot struct {
+	GatewayID       string   `json:"gateway_id,omitempty"`
+	GatewayName     string   `json:"gateway_name,omitempty"`
 	CheckedAt       string   `json:"checked_at"`
 	OK              bool     `json:"ok"`
 	Hostname        string   `json:"hostname,omitempty"`
@@ -183,40 +195,48 @@ type FortiHealthSnapshot struct {
 
 // AuditLogItem stores recent plugin actions for the admin audit ledger.
 type AuditLogItem struct {
-	Time      string `json:"time"`
-	Actor     string `json:"actor"`
-	ServiceID string `json:"service_id,omitempty"`
-	Hostname  string `json:"hostname,omitempty"`
-	Action    string `json:"action"`
-	Detail    string `json:"detail"`
-	Tone      string `json:"tone"`
+	Time        string `json:"time"`
+	Actor       string `json:"actor"`
+	ServiceID   string `json:"service_id,omitempty"`
+	Hostname    string `json:"hostname,omitempty"`
+	GatewayID   string `json:"gateway_id,omitempty"`
+	GatewayName string `json:"gateway_name,omitempty"`
+	Action      string `json:"action"`
+	Detail      string `json:"detail"`
+	Tone        string `json:"tone"`
 }
 
-// ReconcileReport caches the latest drift check between KV and FortiGate CMDB.
+// ReconcileReport caches the latest drift check between KV and all configured FortiGate CMDBs.
 type ReconcileReport struct {
 	ScannedAt    string           `json:"scanned_at"`
+	GatewayCount int              `json:"gateway_count,omitempty"`
 	OrphanVIPs   []OrphanVIPItem  `json:"orphan_vips,omitempty"`
 	MissingVIPs  []MissingVIPItem `json:"missing_vips,omitempty"`
+	Warnings     []string         `json:"warnings,omitempty"`
 	MatchedCount int              `json:"matched_count"`
 	Error        string           `json:"error,omitempty"`
 }
 
 type OrphanVIPItem struct {
-	Name    string `json:"name"`
-	ExtIP   string `json:"ext_ip"`
-	ExtPort string `json:"ext_port"`
-	IntIP   string `json:"int_ip"`
-	IntPort string `json:"int_port"`
-	Proto   string `json:"proto"`
+	GatewayID   string `json:"gateway_id,omitempty"`
+	GatewayName string `json:"gateway_name,omitempty"`
+	Name        string `json:"name"`
+	ExtIP       string `json:"ext_ip"`
+	ExtPort     string `json:"ext_port"`
+	IntIP       string `json:"int_ip"`
+	IntPort     string `json:"int_port"`
+	Proto       string `json:"proto"`
 }
 
 type MissingVIPItem struct {
-	ServiceID string `json:"service_id"`
-	Hostname  string `json:"hostname"`
-	VIPName   string `json:"vip_name"`
-	ExtPort   int    `json:"ext_port"`
-	IntPort   int    `json:"int_port"`
-	Protocol  string `json:"protocol"`
+	GatewayID   string `json:"gateway_id,omitempty"`
+	GatewayName string `json:"gateway_name,omitempty"`
+	ServiceID   string `json:"service_id"`
+	Hostname    string `json:"hostname"`
+	VIPName     string `json:"vip_name"`
+	ExtPort     int    `json:"ext_port"`
+	IntPort     int    `json:"int_port"`
+	Protocol    string `json:"protocol"`
 }
 
 func svcKVKey(serviceID string) string { return kvSvcPrefix + serviceID }
@@ -350,7 +370,10 @@ func loadIPPools(cfg *Settings) []PublicIPPool {
 	}
 	foundPrimary := false
 	for i := range pools {
-		if pools[i].IP == cfg.NATPublicIP {
+		if pools[i].GatewayID == "" {
+			pools[i].GatewayID = "default"
+		}
+		if pools[i].IP == cfg.NATPublicIP && pools[i].GatewayID == "default" {
 			foundPrimary = true
 			if pools[i].ExtInterface == "" {
 				pools[i].ExtInterface = cfg.ExtInterface
@@ -367,6 +390,7 @@ func loadIPPools(cfg *Settings) []PublicIPPool {
 	if !foundPrimary && cfg.NATPublicIP != "" {
 		primary := PublicIPPool{
 			IP:           cfg.NATPublicIP,
+			GatewayID:    "default",
 			ExtInterface: cfg.ExtInterface,
 			VIPGrpPrefix: cfg.VIPGrpPrefix,
 			PolicyID:     cfg.InboundPolicyID,
@@ -378,6 +402,53 @@ func loadIPPools(cfg *Settings) []PublicIPPool {
 	return pools
 }
 
+func loadIPPoolsForGateway(cfg *Settings, gw *FortiGateway) []PublicIPPool {
+	all := loadIPPools(cfg)
+	if gw == nil {
+		return all
+	}
+	var out []PublicIPPool
+	seen := map[string]bool{}
+	if strings.TrimSpace(gw.NATPublicIP) != "" {
+		primary := PublicIPPool{
+			IP:           gw.NATPublicIP,
+			GatewayID:    gw.ID,
+			ExtInterface: gw.EffectiveExtInterface(),
+			VIPGrpPrefix: gw.EffectiveVIPGrpPrefix(),
+			PolicyID:     gw.EffectivePolicyID(),
+			Enabled:      true,
+			Note:         gw.Name + " 主入口 IP",
+		}
+		// Let explicit pool override parameters for this IP on this gateway if saved.
+		for _, p := range all {
+			if p.GatewayID == gw.ID && p.IP == gw.NATPublicIP {
+				if p.ExtInterface != "" {
+					primary.ExtInterface = p.ExtInterface
+				}
+				if p.VIPGrpPrefix != "" {
+					primary.VIPGrpPrefix = p.VIPGrpPrefix
+				}
+				if p.PolicyID > 0 {
+					primary.PolicyID = p.PolicyID
+				}
+				if p.Note != "" {
+					primary.Note = p.Note
+				}
+				break
+			}
+		}
+		out = append(out, primary)
+		seen[primary.IP] = true
+	}
+	for _, p := range all {
+		if p.GatewayID == gw.ID && !seen[p.IP] {
+			seen[p.IP] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func saveIPPools(pools []PublicIPPool) error {
 	b, err := json.Marshal(pools)
 	if err != nil {
@@ -386,7 +457,155 @@ func saveIPPools(pools []PublicIPPool) error {
 	return host.KVSet(kvKeyIPPools, string(b))
 }
 
+func loadDefaultGatewayMeta() DefaultGatewayMeta {
+	var m DefaultGatewayMeta
+	if raw, ok, err := host.KVGet(kvKeyDefaultGw); err == nil && ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &m)
+	}
+	return m
+}
+
+func saveDefaultGatewayMeta(m DefaultGatewayMeta) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return host.KVSet(kvKeyDefaultGw, string(b))
+}
+
+func loadExtraGateways() []FortiGateway {
+	raw, ok, err := host.KVGet(kvKeyGateways)
+	if err != nil || !ok || raw == "" {
+		return nil
+	}
+	var out []FortiGateway
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func saveExtraGateways(gws []FortiGateway) error {
+	clean := make([]FortiGateway, 0, len(gws))
+	for _, g := range gws {
+		if g.ID == "" || g.ID == "default" || g.IsDefault {
+			continue
+		}
+		clean = append(clean, g)
+	}
+	if len(clean) == 0 {
+		return host.KVDelete(kvKeyGateways)
+	}
+	b, err := json.Marshal(clean)
+	if err != nil {
+		return err
+	}
+	return host.KVSet(kvKeyGateways, string(b))
+}
+
+func buildDefaultGateway(cfg *Settings, meta *DefaultGatewayMeta) FortiGateway {
+	gw := FortiGateway{
+		ID:               "default",
+		Name:             "默认飞塔网关",
+		URL:              cfg.FortigateURL,
+		Token:            cfg.FortigateToken,
+		CAPEM:            cfg.FortigateCAPEM,
+		VDOM:             cfg.FortigateVDOM,
+		NATPublicIP:      cfg.NATPublicIP,
+		ExtInterface:     cfg.ExtInterface,
+		VIPGrpPrefix:     cfg.VIPGrpPrefix,
+		InboundPolicyID:  cfg.InboundPolicyID,
+		PortMin:          cfg.PortMin,
+		PortMax:          cfg.PortMax,
+		ReservedPortsRaw: cfg.ReservedPortsRaw,
+		NodeIDs:          sortedSetKeys(cfg.Nodes),
+		Enabled:          true,
+		Note:             "插件系统设置主网关",
+		IsDefault:        true,
+	}
+	if cfg.InternalCIDR != nil {
+		gw.InternalCIDR = cfg.InternalCIDR.String()
+	}
+	if meta != nil {
+		if strings.TrimSpace(meta.Name) != "" {
+			gw.Name = strings.TrimSpace(meta.Name)
+		}
+		gw.Region = strings.TrimSpace(meta.Region)
+		if len(meta.NodeIDs) > 0 {
+			gw.NodeIDs = append([]string(nil), meta.NodeIDs...)
+		}
+		if len(meta.Locations) > 0 {
+			gw.Locations = append([]string(nil), meta.Locations...)
+		}
+		gw.Enabled = !meta.Disabled
+		if strings.TrimSpace(meta.Note) != "" {
+			gw.Note = strings.TrimSpace(meta.Note)
+		}
+		gw.UpdatedAt = meta.UpdatedAt
+	}
+	return gw
+}
+
+func loadAllGateways(cfg *Settings) []FortiGateway {
+	meta := loadDefaultGatewayMeta()
+	defGw := buildDefaultGateway(cfg, &meta)
+	extras := loadExtraGateways()
+	out := make([]FortiGateway, 0, 1+len(extras))
+	out = append(out, defGw)
+	for _, g := range extras {
+		if g.ID == "" || g.ID == "default" {
+			continue
+		}
+		if g.VDOM == "" {
+			g.VDOM = "root"
+		}
+		if g.ExtInterface == "" {
+			g.ExtInterface = "port1"
+		}
+		if g.VIPGrpPrefix == "" {
+			g.VIPGrpPrefix = "vipgrp-nat"
+		}
+		if g.PortMin <= 0 {
+			g.PortMin = defaultPortMin
+		}
+		if g.PortMax <= 0 {
+			g.PortMax = defaultPortMax
+		}
+		g.IsDefault = false
+		out = append(out, g)
+	}
+	return out
+}
+
+func findGatewayByID(cfg *Settings, id string) (*FortiGateway, bool) {
+	target := strings.TrimSpace(id)
+	if target == "" {
+		target = "default"
+	}
+	gws := loadAllGateways(cfg)
+	for i := range gws {
+		if gws[i].ID == target {
+			return &gws[i], true
+		}
+	}
+	return nil, false
+}
+
+func MaskToken(tok string) string {
+	t := strings.TrimSpace(tok)
+	if t == "" {
+		return "未配置"
+	}
+	if len(t) <= 8 {
+		return "****"
+	}
+	return t[:4] + "..." + t[len(t)-4:]
+}
+
 func loadHealthSnapshot() *FortiHealthSnapshot {
+	if m := loadHealthMap(); len(m) > 0 {
+		if s := m["default"]; s != nil {
+			return s
+		}
+	}
 	raw, ok, err := host.KVGet(kvKeyHealth)
 	if err != nil || !ok || raw == "" {
 		return nil
@@ -402,13 +621,54 @@ func saveHealthSnapshot(s *FortiHealthSnapshot) {
 	if s == nil {
 		return
 	}
-	if b, err := json.Marshal(s); err == nil {
-		_ = host.KVSet(kvKeyHealth, string(b))
+	if s.GatewayID == "" {
+		s.GatewayID = "default"
 	}
+	if s.GatewayID == "default" {
+		if b, err := json.Marshal(s); err == nil {
+			_ = host.KVSet(kvKeyHealth, string(b))
+		}
+	}
+	m := loadHealthMap()
+	if m == nil {
+		m = map[string]*FortiHealthSnapshot{}
+	}
+	m[s.GatewayID] = s
+	if b, err := json.Marshal(m); err == nil {
+		_ = host.KVSet(kvKeyHealthMap, string(b))
+	}
+}
+
+func loadHealthMap() map[string]*FortiHealthSnapshot {
+	out := map[string]*FortiHealthSnapshot{}
+	if raw, ok, err := host.KVGet(kvKeyHealthMap); err == nil && ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	if _, hasDef := out["default"]; !hasDef {
+		if raw, ok, err := host.KVGet(kvKeyHealth); err == nil && ok && raw != "" {
+			var s FortiHealthSnapshot
+			if json.Unmarshal([]byte(raw), &s) == nil {
+				if s.GatewayID == "" {
+					s.GatewayID = "default"
+				}
+				out["default"] = &s
+			}
+		}
+	}
+	return out
 }
 
 func clearHealthSnapshot() {
 	_ = host.KVDelete(kvKeyHealth)
+	m := loadHealthMap()
+	if _, ok := m["default"]; ok {
+		delete(m, "default")
+		if len(m) == 0 {
+			_ = host.KVDelete(kvKeyHealthMap)
+		} else if b, err := json.Marshal(m); err == nil {
+			_ = host.KVSet(kvKeyHealthMap, string(b))
+		}
+	}
 }
 
 func loadAuditLogs() []AuditLogItem {
@@ -422,15 +682,21 @@ func loadAuditLogs() []AuditLogItem {
 }
 
 func appendAuditLog(actor, serviceID, hostname, action, detail, tone string) {
+	appendAuditLogWithGw(actor, serviceID, hostname, "", "", action, detail, tone)
+}
+
+func appendAuditLogWithGw(actor, serviceID, hostname, gwID, gwName, action, detail, tone string) {
 	items := loadAuditLogs()
 	entry := AuditLogItem{
-		Time:      nowUTC().Format("2006-01-02 15:04:05 UTC"),
-		Actor:     actor,
-		ServiceID: serviceID,
-		Hostname:  hostname,
-		Action:    action,
-		Detail:    SanitizeRemark(detail),
-		Tone:      tone,
+		Time:        nowUTC().Format("2006-01-02 15:04:05 UTC"),
+		Actor:       actor,
+		ServiceID:   serviceID,
+		Hostname:    hostname,
+		GatewayID:   gwID,
+		GatewayName: gwName,
+		Action:      action,
+		Detail:      SanitizeRemark(detail),
+		Tone:        tone,
 	}
 	if entry.Detail == "" {
 		entry.Detail = detail
@@ -463,6 +729,14 @@ func saveReconcileReport(r *ReconcileReport) {
 	if b, err := json.Marshal(r); err == nil {
 		_ = host.KVSet(kvKeySyncCache, string(b))
 	}
+}
+
+func poolLockKey(gwID, extIP string) string {
+	g := strings.TrimSpace(gwID)
+	if g == "" || g == "default" {
+		return extIP
+	}
+	return g + ":" + extIP
 }
 
 func withPoolLock(extIP string, fn func() error) error {

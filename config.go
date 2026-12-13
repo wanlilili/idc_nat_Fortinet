@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,7 @@ const (
 // Settings holds parsed operator configuration from Request.Config.
 type Settings struct {
 	FortigateURL               string
+	ExtraFortigateURLs         string
 	FortigateToken             string
 	FortigateCAPEM             string
 	FortigateVDOM              string
@@ -31,6 +33,7 @@ type Settings struct {
 	InboundPolicyID            int
 	PortMin                    int
 	PortMax                    int
+	ReservedPortsRaw           string
 	ReservedPorts              map[int]bool
 	InternalCIDR               *netip.Prefix
 	Nodes                      map[string]bool
@@ -41,12 +44,14 @@ type Settings struct {
 	RequireWhitelistBeforeOpen bool
 }
 
-// EffectiveQuota describes the resolved quotas and NAT endpoint for a service.
+// EffectiveQuota describes the resolved quotas, gateway, and NAT endpoint for a service.
 type EffectiveQuota struct {
 	Enabled        bool
 	DisabledReason string
 	PortQuota      int
 	WhitelistQuota int
+	GatewayID      string
+	GatewayName    string
 	PublicIP       string
 	ExtInterface   string
 	VIPGrpPrefix   string
@@ -55,9 +60,181 @@ type EffectiveQuota struct {
 	TierLabel      string
 }
 
+// FortiGateway represents one FortiGate VM controller serving one or more regions/PVE nodes.
+type FortiGateway struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Region           string   `json:"region,omitempty"`
+	URL              string   `json:"url"`
+	Token            string   `json:"token"`
+	CAPEM            string   `json:"ca_pem,omitempty"`
+	VDOM             string   `json:"vdom"`
+	NATPublicIP      string   `json:"nat_public_ip"`
+	ExtInterface     string   `json:"ext_interface"`
+	VIPGrpPrefix     string   `json:"vipgrp_prefix"`
+	InboundPolicyID  int      `json:"inbound_policy_id"`
+	PortMin          int      `json:"port_min"`
+	PortMax          int      `json:"port_max"`
+	ReservedPortsRaw string   `json:"reserved_ports,omitempty"`
+	InternalCIDR     string   `json:"internal_cidr,omitempty"`
+	NodeIDs          []string `json:"node_ids,omitempty"`
+	Locations        []string `json:"locations,omitempty"`
+	Enabled          bool     `json:"enabled"`
+	Note             string   `json:"note,omitempty"`
+	UpdatedAt        string   `json:"updated_at,omitempty"`
+	IsDefault        bool     `json:"is_default,omitempty"`
+}
+
+// DefaultGatewayMeta stores optional workbench overrides (friendly name/region/bindings/enable toggle)
+// for the "default" gateway sourced from plugin system settings.
+type DefaultGatewayMeta struct {
+	Name      string   `json:"name,omitempty"`
+	Region    string   `json:"region,omitempty"`
+	NodeIDs   []string `json:"node_ids,omitempty"`
+	Locations []string `json:"locations,omitempty"`
+	Disabled  bool     `json:"disabled,omitempty"`
+	Note      string   `json:"note,omitempty"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+}
+
+func (g *FortiGateway) EffectiveVDOM() string {
+	if g != nil && strings.TrimSpace(g.VDOM) != "" {
+		return strings.TrimSpace(g.VDOM)
+	}
+	return "root"
+}
+
+func (g *FortiGateway) EffectiveExtInterface() string {
+	if g != nil && strings.TrimSpace(g.ExtInterface) != "" {
+		return strings.TrimSpace(g.ExtInterface)
+	}
+	return "port1"
+}
+
+func (g *FortiGateway) EffectiveVIPGrpPrefix() string {
+	if g != nil && strings.TrimSpace(g.VIPGrpPrefix) != "" {
+		return strings.TrimSpace(g.VIPGrpPrefix)
+	}
+	return "vipgrp-nat"
+}
+
+func (g *FortiGateway) EffectivePolicyID() int {
+	if g != nil && g.InboundPolicyID >= 0 {
+		return g.InboundPolicyID
+	}
+	return defaultPolicyID
+}
+
+func (g *FortiGateway) EffectivePortRange() (int, int) {
+	if g == nil || g.PortMin < 1 || g.PortMax > 65535 || g.PortMin > g.PortMax {
+		return defaultPortMin, defaultPortMax
+	}
+	return g.PortMin, g.PortMax
+}
+
+func (g *FortiGateway) ReservedPortsMap() map[int]bool {
+	if g == nil || strings.TrimSpace(g.ReservedPortsRaw) == "" {
+		return map[int]bool{}
+	}
+	return parseReservedPorts(g.ReservedPortsRaw)
+}
+
+func (g *FortiGateway) ParsedInternalCIDR() (*netip.Prefix, error) {
+	if g == nil || strings.TrimSpace(g.InternalCIDR) == "" {
+		return nil, nil
+	}
+	p, err := netip.ParsePrefix(strings.TrimSpace(g.InternalCIDR))
+	if err != nil || !p.Addr().Is4() {
+		return nil, fmt.Errorf("网关 %s 的 internal_cidr %q 不是有效的 IPv4 CIDR", g.Name, g.InternalCIDR)
+	}
+	norm := netip.PrefixFrom(p.Masked().Addr(), p.Bits())
+	return &norm, nil
+}
+
+// Hostname returns lowercase hostname without scheme/path/port (matching host's $config check).
+func (g *FortiGateway) Hostname() string {
+	if g == nil || strings.TrimSpace(g.URL) == "" {
+		return ""
+	}
+	u, err := url.Parse(strings.TrimSpace(g.URL))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
+func (g *FortiGateway) ReadyForAPI() error {
+	if g == nil {
+		return errors.New("未匹配到可用的飞塔网关")
+	}
+	if !g.Enabled {
+		return fmt.Errorf("飞塔网关「%s」处于停用状态", g.Name)
+	}
+	return g.ReadyForCleanupAPI()
+}
+
+func (g *FortiGateway) ReadyForCleanupAPI() error {
+	if g == nil {
+		return errors.New("未匹配到可用的飞塔网关")
+	}
+	if strings.TrimSpace(g.URL) == "" {
+		return fmt.Errorf("飞塔网关「%s」尚未配置 HTTPS 管理地址", g.Name)
+	}
+	u, err := url.Parse(strings.TrimSpace(g.URL))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return fmt.Errorf("飞塔网关「%s」管理地址 %q 必须是以 https:// 开头的有效地址", g.Name, g.URL)
+	}
+	if strings.TrimSpace(g.Token) == "" {
+		return fmt.Errorf("飞塔网关「%s」尚未配置 REST API Token", g.Name)
+	}
+	if strings.TrimSpace(g.NATPublicIP) == "" {
+		return fmt.Errorf("飞塔网关「%s」尚未配置默认 NAT 公网入口 IP", g.Name)
+	}
+	return nil
+}
+
+func (g *FortiGateway) MatchesNodeID(nodeID string) bool {
+	if g == nil || strings.TrimSpace(nodeID) == "" {
+		return false
+	}
+	target := strings.TrimSpace(nodeID)
+	for _, n := range g.NodeIDs {
+		if strings.TrimSpace(n) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *FortiGateway) MatchesLocation(location, nodeName string) bool {
+	if g == nil || len(g.Locations) == 0 {
+		return false
+	}
+	locLow := strings.ToLower(strings.TrimSpace(location))
+	nameLow := strings.ToLower(strings.TrimSpace(nodeName))
+	for _, pat := range g.Locations {
+		p := strings.ToLower(strings.TrimSpace(pat))
+		if p == "" {
+			continue
+		}
+		if locLow != "" && (locLow == p || strings.Contains(locLow, p)) {
+			return true
+		}
+		if nameLow != "" && (nameLow == p || strings.Contains(nameLow, p)) {
+			return true
+		}
+	}
+	return false
+}
+
 func parseSettings(raw map[string]string) (*Settings, error) {
+	rpRaw, hasRP := raw["reserved_ports"]
+	if !hasRP {
+		rpRaw = "22,80,443,3389,8006,8443,8964"
+	}
 	s := &Settings{
 		FortigateURL:               strings.TrimRight(strings.TrimSpace(raw["fortigate_url"]), "/"),
+		ExtraFortigateURLs:         strings.TrimSpace(raw["extra_fortigate_urls"]),
 		FortigateToken:             strings.TrimSpace(raw["fortigate_token"]),
 		FortigateCAPEM:             strings.TrimSpace(raw["fortigate_ca_pem"]),
 		FortigateVDOM:              strings.TrimSpace(raw["fortigate_vdom"]),
@@ -67,6 +244,7 @@ func parseSettings(raw map[string]string) (*Settings, error) {
 		InboundPolicyID:            defaultPolicyID,
 		PortMin:                    defaultPortMin,
 		PortMax:                    defaultPortMax,
+		ReservedPortsRaw:           strings.TrimSpace(rpRaw),
 		ReservedPorts:              map[int]bool{},
 		Nodes:                      parseCSVSet(raw["nodes"]),
 		StandardPlans:              parseCSVSet(raw["tier_standard_plans"]),
@@ -104,10 +282,6 @@ func parseSettings(raw map[string]string) (*Settings, error) {
 		s.PortMin, s.PortMax = minP, maxP
 	}
 
-	rpRaw, ok := raw["reserved_ports"]
-	if !ok {
-		rpRaw = "22,80,443,3389,8006,8443,8964"
-	}
 	if strings.TrimSpace(rpRaw) != "" {
 		s.ReservedPorts = parseReservedPorts(rpRaw)
 	}
@@ -147,7 +321,98 @@ func parseSettings(raw map[string]string) (*Settings, error) {
 			return s, errors.New("fortigate_url 必须是以 https:// 开头的有效地址")
 		}
 	}
+	if s.ExtraFortigateURLs != "" {
+		for _, tok := range splitURLTokens(s.ExtraFortigateURLs) {
+			u, err := url.Parse(tok)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+				return s, fmt.Errorf("extra_fortigate_urls 中的 %q 必须是以 https:// 开头的有效地址", tok)
+			}
+		}
+	}
 	return s, nil
+}
+
+func splitURLTokens(raw string) []string {
+	var out []string
+	for _, w := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ' ' || r == '|' || r == ',' || r == '，' || r == '\t' || r == '=' || r == ';'
+	}) {
+		w = strings.TrimSpace(w)
+		if w != "" {
+			out = append(out, strings.TrimRight(w, "/"))
+		}
+	}
+	return out
+}
+
+// ExtractAllowedURLHosts mirrors idc-Billing host's requestHost.configHosts() parsing
+// on type:"url" fields (fortigate_url + extra_fortigate_urls).
+func ExtractAllowedURLHosts(cfg *Settings) map[string]bool {
+	out := map[string]bool{}
+	if cfg == nil {
+		return out
+	}
+	add := func(raw string) {
+		for _, word := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == '\n' || r == '\r' || r == ' ' || r == '|' || r == ',' || r == '\t' || r == '='
+		}) {
+			if u, err := url.Parse(word); err == nil && u.Scheme == "https" && u.Hostname() != "" {
+				out[strings.ToLower(u.Hostname())] = true
+			}
+		}
+	}
+	add(cfg.FortigateURL)
+	add(cfg.ExtraFortigateURLs)
+	return out
+}
+
+// UnallowedGatewayURLs returns enabled gateway URLs that are not yet authorized by $config type:"url" fields.
+func UnallowedGatewayURLs(cfg *Settings, gws []FortiGateway) []string {
+	allowed := ExtractAllowedURLHosts(cfg)
+	seen := map[string]bool{}
+	var missing []string
+	for _, gw := range gws {
+		if !gw.Enabled || strings.TrimSpace(gw.URL) == "" {
+			continue
+		}
+		h := gw.Hostname()
+		if h == "" || allowed[h] {
+			continue
+		}
+		clean := strings.TrimRight(strings.TrimSpace(gw.URL), "/")
+		if !seen[clean] {
+			seen[clean] = true
+			missing = append(missing, clean)
+		}
+	}
+	return missing
+}
+
+// MissingExtraURLCSV builds a ready-to-paste value for extra_fortigate_urls combining current
+// configured extra URLs with any extra enabled gateway URLs missing from host $config.
+func MissingExtraURLCSV(cfg *Settings, gws []FortiGateway) string {
+	allowed := ExtractAllowedURLHosts(cfg)
+	seen := map[string]bool{}
+	var urls []string
+	if cfg != nil {
+		for _, tok := range splitURLTokens(cfg.ExtraFortigateURLs) {
+			if !seen[tok] {
+				seen[tok] = true
+				urls = append(urls, tok)
+			}
+		}
+	}
+	for _, gw := range gws {
+		if gw.IsDefault || !gw.Enabled || strings.TrimSpace(gw.URL) == "" {
+			continue
+		}
+		clean := strings.TrimRight(strings.TrimSpace(gw.URL), "/")
+		if h := gw.Hostname(); h != "" && !allowed[h] && !seen[clean] {
+			seen[clean] = true
+			urls = append(urls, clean)
+		}
+	}
+	return strings.Join(urls, ",")
 }
 
 func (s *Settings) ReadyForAPI() error {
@@ -272,8 +537,14 @@ func ValidatePublicIPv4(raw string) (string, error) {
 	return addr.String(), nil
 }
 
-// SelectInternalIPv4 finds the VM's internal IPv4 target for FortiGate mappedip.
+// SelectInternalIPv4 finds the VM's internal IPv4 target using plugin default settings.
 func SelectInternalIPv4(svc *sdk.Service, cfg *Settings) (string, error) {
+	return SelectInternalIPv4ForGateway(svc, cfg, nil)
+}
+
+// SelectInternalIPv4ForGateway finds the VM's internal IPv4 target using the matched gateway's CIDR first,
+// falling back to Settings.InternalCIDR or private/CGNAT auto-detection.
+func SelectInternalIPv4ForGateway(svc *sdk.Service, cfg *Settings, gw *FortiGateway) (string, error) {
 	if svc == nil || len(svc.IPv4) == 0 {
 		return "", errors.New("当前服务器尚未分配 IPv4 内网地址")
 	}
@@ -296,13 +567,23 @@ func SelectInternalIPv4(svc *sdk.Service, cfg *Settings) (string, error) {
 	if len(candidates) == 0 {
 		return "", errors.New("未识别到有效的服务器 IPv4 地址")
 	}
-	if cfg != nil && cfg.InternalCIDR != nil {
+	var cidr *netip.Prefix
+	if gw != nil && strings.TrimSpace(gw.InternalCIDR) != "" {
+		parsed, err := gw.ParsedInternalCIDR()
+		if err != nil {
+			return "", err
+		}
+		cidr = parsed
+	} else if cfg != nil && cfg.InternalCIDR != nil {
+		cidr = cfg.InternalCIDR
+	}
+	if cidr != nil {
 		for _, a := range candidates {
-			if cfg.InternalCIDR.Contains(a) {
+			if cidr.Contains(a) {
 				return a.String(), nil
 			}
 		}
-		return "", fmt.Errorf("服务器 IPv4 (%s) 不在插件配置的内网网段 %s 内", candidates[0].String(), cfg.InternalCIDR.String())
+		return "", fmt.Errorf("服务器 IPv4 (%s) 不在目标网段 %s 内", candidates[0].String(), cidr.String())
 	}
 	// Prefer CGNAT (100.64.0.0/10) or RFC1918 when internal_cidr is omitted.
 	for _, a := range candidates {
@@ -360,21 +641,160 @@ func SanitizeRemark(raw string) string {
 	return string(runes)
 }
 
-// ResolveQuota determines effective NAT quotas and public IP pool endpoint for a service.
-func ResolveQuota(cfg *Settings, svc *sdk.Service, tiers map[string]PlanTierRule, override *QuotaOverride, pools []PublicIPPool) EffectiveQuota {
-	eq := EffectiveQuota{
-		PublicIP:     cfg.NATPublicIP,
-		ExtInterface: cfg.ExtInterface,
-		VIPGrpPrefix: cfg.VIPGrpPrefix,
-		PolicyID:     cfg.InboundPolicyID,
-	}
+// ResolveGateway picks the FortiGate gateway responsible for svc based on:
+// 1) Existing sticky slot binding (never silently jump allocated ports across firewalls)
+// 2) Per-service admin override GatewayID
+// 3) PlanTierRule GatewayID
+// 4) Dynamic NodeID match (extra gateways first, then default)
+// 5) Dynamic Location / Node name keyword match (extra gateways first, then default)
+// 6) Wildcard catch-all default gateway (when default has no node/location restriction)
+func ResolveGateway(cfg *Settings, svc *sdk.Service, gws []FortiGateway, st *ServiceNATState, tiers map[string]PlanTierRule, override *QuotaOverride) (*FortiGateway, string) {
 	if svc == nil {
-		eq.DisabledReason = "缺少服务上下文"
-		return eq
+		return nil, "缺少服务上下文"
 	}
-	if len(cfg.Nodes) > 0 && !cfg.Nodes[svc.Node.ID] {
-		eq.DisabledReason = "所在节点未启用飞塔 NAT 映射"
-		return eq
+	byID := make(map[string]*FortiGateway, len(gws))
+	var defaultGw *FortiGateway
+	var extras []*FortiGateway
+	for i := range gws {
+		gw := &gws[i]
+		byID[gw.ID] = gw
+		if gw.ID == "default" || gw.IsDefault {
+			defaultGw = gw
+		} else {
+			extras = append(extras, gw)
+		}
+	}
+
+	// 1. Existing allocated slots stay anchored to their original FortiGate.
+	if st != nil && len(st.Slots) > 0 {
+		effID := strings.TrimSpace(st.GatewayID)
+		if effID == "" {
+			effID = "default"
+		}
+		gw := byID[effID]
+		if gw == nil {
+			return nil, fmt.Sprintf("已有端口槽位绑定的飞塔网关 (%s) 不存在或已被删除", effID)
+		}
+		if !gw.Enabled {
+			return nil, fmt.Sprintf("所属飞塔网关「%s」当前已停用", gw.Name)
+		}
+		return gw, ""
+	}
+
+	// 2. Per-service admin override GatewayID.
+	if override != nil && strings.TrimSpace(override.GatewayID) != "" {
+		gid := strings.TrimSpace(override.GatewayID)
+		gw := byID[gid]
+		if gw == nil {
+			return nil, fmt.Sprintf("特批绑定的飞塔网关 %q 不存在", gid)
+		}
+		if !gw.Enabled {
+			return nil, fmt.Sprintf("特批绑定的飞塔网关「%s」当前已停用", gw.Name)
+		}
+		return gw, ""
+	}
+
+	// 3. Plan-level GatewayID pinning.
+	if svc.PlanID != "" {
+		if r, ok := tiers[svc.PlanID]; ok && strings.TrimSpace(r.GatewayID) != "" {
+			gid := strings.TrimSpace(r.GatewayID)
+			gw := byID[gid]
+			if gw == nil {
+				return nil, fmt.Sprintf("套餐绑定的飞塔网关 %q 不存在", gid)
+			}
+			if !gw.Enabled {
+				return nil, fmt.Sprintf("套餐绑定的飞塔网关「%s」当前已停用", gw.Name)
+			}
+			return gw, ""
+		}
+	}
+
+	// 4. Previously recorded gateway (when enabled and no slots yet).
+	if st != nil && strings.TrimSpace(st.GatewayID) != "" {
+		if gw := byID[strings.TrimSpace(st.GatewayID)]; gw != nil && gw.Enabled {
+			return gw, ""
+		}
+	}
+
+	// 5. Exact PVE Node ID binding (check extra gateways first, then default).
+	for _, gw := range extras {
+		if gw.Enabled && gw.MatchesNodeID(svc.Node.ID) {
+			return gw, ""
+		}
+	}
+	if defaultGw != nil && defaultGw.Enabled && defaultGw.MatchesNodeID(svc.Node.ID) {
+		return defaultGw, ""
+	}
+
+	// 6. Region / Location / Node Name keyword matching.
+	for _, gw := range extras {
+		if gw.Enabled && gw.MatchesLocation(svc.Node.Location, svc.Node.Name) {
+			return gw, ""
+		}
+	}
+	if defaultGw != nil && defaultGw.Enabled && defaultGw.MatchesLocation(svc.Node.Location, svc.Node.Name) {
+		return defaultGw, ""
+	}
+
+	// 7. Catch-all wildcard default gateway (only when default has no explicit node/location filter).
+	if defaultGw != nil && defaultGw.Enabled && len(defaultGw.NodeIDs) == 0 && len(defaultGw.Locations) == 0 {
+		return defaultGw, ""
+	}
+
+	if len(gws) <= 1 {
+		return nil, "所在节点未启用飞塔 NAT 映射"
+	}
+	nodeDesc := strings.TrimSpace(svc.Node.Name)
+	if nodeDesc == "" {
+		nodeDesc = svc.Node.ID
+	}
+	if loc := strings.TrimSpace(svc.Node.Location); loc != "" {
+		nodeDesc += " / " + loc
+	}
+	return nil, fmt.Sprintf("所在节点 (%s) 未绑定任何启用中的飞塔网关，请管理员在「多飞塔网关」配置绑定", nodeDesc)
+}
+
+// ResolveQuota determines effective NAT quotas and public IP pool endpoint for a service using default gateway.
+func ResolveQuota(cfg *Settings, svc *sdk.Service, tiers map[string]PlanTierRule, override *QuotaOverride, pools []PublicIPPool) EffectiveQuota {
+	gw := &FortiGateway{
+		ID:               "default",
+		Name:             "默认飞塔网关",
+		URL:              cfg.FortigateURL,
+		Token:            cfg.FortigateToken,
+		CAPEM:            cfg.FortigateCAPEM,
+		VDOM:             cfg.FortigateVDOM,
+		NATPublicIP:      cfg.NATPublicIP,
+		ExtInterface:     cfg.ExtInterface,
+		VIPGrpPrefix:     cfg.VIPGrpPrefix,
+		InboundPolicyID:  cfg.InboundPolicyID,
+		PortMin:          cfg.PortMin,
+		PortMax:          cfg.PortMax,
+		ReservedPortsRaw: cfg.ReservedPortsRaw,
+		NodeIDs:          sortedSetKeys(cfg.Nodes),
+		Enabled:          true,
+		IsDefault:        true,
+	}
+	if len(cfg.Nodes) > 0 && svc != nil && !cfg.Nodes[svc.Node.ID] {
+		return EffectiveQuota{DisabledReason: "所在节点未启用飞塔 NAT 映射"}
+	}
+	return ResolveQuotaForGateway(cfg, svc, gw, tiers, override, pools)
+}
+
+// ResolveQuotaForGateway determines effective NAT quotas and public IP pool endpoint on a resolved gateway.
+func ResolveQuotaForGateway(cfg *Settings, svc *sdk.Service, gw *FortiGateway, tiers map[string]PlanTierRule, override *QuotaOverride, pools []PublicIPPool) EffectiveQuota {
+	if svc == nil {
+		return EffectiveQuota{DisabledReason: "缺少服务上下文"}
+	}
+	if gw == nil {
+		return EffectiveQuota{DisabledReason: "所在节点未绑定可用的飞塔网关"}
+	}
+	eq := EffectiveQuota{
+		GatewayID:    gw.ID,
+		GatewayName:  gw.Name,
+		PublicIP:     gw.NATPublicIP,
+		ExtInterface: gw.EffectiveExtInterface(),
+		VIPGrpPrefix: gw.EffectiveVIPGrpPrefix(),
+		PolicyID:     gw.EffectivePolicyID(),
 	}
 
 	switch {
@@ -432,9 +852,13 @@ func ResolveQuota(cfg *Settings, svc *sdk.Service, tiers map[string]PlanTierRule
 		}
 	}
 
-	// Enrich endpoint parameters from public IP pool if a matching pool entry exists.
+	// Enrich endpoint parameters from public IP pool scoped to this gateway.
 	for _, p := range pools {
-		if p.IP == eq.PublicIP && p.Enabled {
+		poolGw := p.GatewayID
+		if poolGw == "" {
+			poolGw = "default"
+		}
+		if p.IP == eq.PublicIP && p.Enabled && poolGw == gw.ID {
 			if p.ExtInterface != "" {
 				eq.ExtInterface = p.ExtInterface
 			}
@@ -448,6 +872,20 @@ func ResolveQuota(cfg *Settings, svc *sdk.Service, tiers map[string]PlanTierRule
 		}
 	}
 	return eq
+}
+
+func sortedSetKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k, ok := range m {
+		if ok && strings.TrimSpace(k) != "" {
+			out = append(out, strings.TrimSpace(k))
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // BuildSrcFilter turns whitelist IPs into FortiOS src-filter objects.
