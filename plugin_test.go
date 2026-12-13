@@ -524,17 +524,23 @@ func TestManifestJSONStrict(t *testing.T) {
 	if err := dec.Decode(&m); err != nil {
 		t.Fatalf("plugin.json failed strict decoding: %v", err)
 	}
-	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.2.0" {
+	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.3.0" {
 		t.Fatalf("unexpected id/abi/version: %+v", m)
+	}
+	if len(m.Config) != 8 {
+		t.Fatalf("expected simplified v1.3.0 manifest with 8 config fields, got %d", len(m.Config))
 	}
 	hasExtraURLs := false
 	for _, f := range m.Config {
+		if strings.ContainsAny(f.Label+f.Help, "()（）") {
+			t.Fatalf("config field %q contains disallowed parentheses: label=%q help=%q", f.Key, f.Label, f.Help)
+		}
 		if f.Key == "extra_fortigate_urls" && f.Type == "url" {
 			hasExtraURLs = true
 		}
 	}
 	if !hasExtraURLs {
-		t.Fatalf("expected extra_fortigate_urls url config field in v1.2.0 manifest")
+		t.Fatalf("expected extra_fortigate_urls url config field in v1.3.0 manifest")
 	}
 	if sdk.AnyHighRisk(m.Permissions) {
 		t.Fatalf("plugin must not require L3 high-risk permissions, got %v", m.Permissions)
@@ -554,9 +560,6 @@ func TestManifestJSONStrict(t *testing.T) {
 	for _, f := range m.Config {
 		if f.Key == "allow_custom_ext_port" {
 			t.Fatalf("obsolete allow_custom_ext_port must be removed")
-		}
-		if f.Key == "port_range" && f.Default != "10000-65535" {
-			t.Fatalf("expected port_range default 10000-65535, got %q", f.Default)
 		}
 	}
 }
@@ -1652,5 +1655,208 @@ func TestMultiGateway_Reconcile_OrphanCleanup_PlanAndServiceOverride(t *testing.
 	for _, tab := range []string{"overview", "gateways", "plans", "ledger", "pools"} {
 		r := handle(&sdk.Request{Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff"}, Config: cfgMap, Input: map[string]string{"tab": tab}})
 		assertUIContract(t, r)
+	}
+}
+
+func collectUIStrings(resp *sdk.Response) []string {
+	var out []string
+	var walkButtons func(btns []sdk.Button)
+	walkButtons = func(btns []sdk.Button) {
+		for _, btn := range btns {
+			out = append(out, btn.Label, btn.Description, btn.Badge, btn.Confirm, btn.DisabledReason)
+			if btn.Modal != nil {
+				out = append(out, btn.Modal.Title, btn.Modal.Description, btn.Modal.SubmitLabel)
+				for _, f := range btn.Modal.Fields {
+					out = append(out, f.Label, f.Help, f.Placeholder)
+					for _, opt := range f.Options {
+						out = append(out, opt.Label)
+					}
+				}
+			}
+			walkButtons(btn.Menu)
+		}
+	}
+	var walkBlocks func(blocks []sdk.Block)
+	walkBlocks = func(blocks []sdk.Block) {
+		for _, b := range blocks {
+			out = append(out, b.Title, b.Text)
+			if b.Hero != nil {
+				out = append(out, b.Hero.Eyebrow, b.Hero.Title, b.Hero.Subtitle, b.Hero.StatusLabel, b.Hero.GuideTitle, b.Hero.GuideText)
+				out = append(out, b.Hero.Badges...)
+				out = append(out, b.Hero.GuideSteps...)
+				for _, m := range b.Hero.Metrics {
+					out = append(out, m.Label, m.Value, m.Sub)
+				}
+				walkButtons(b.Hero.Actions)
+			}
+			out = append(out, b.Columns...)
+			for _, it := range b.Items {
+				out = append(out, it.Label, it.Value)
+			}
+			for _, row := range b.Rows {
+				for _, cell := range row.Cells {
+					out = append(out, cell.Text, cell.Sub)
+				}
+				walkButtons(row.Buttons)
+			}
+			for _, f := range b.Fields {
+				out = append(out, f.Label, f.Help, f.Placeholder)
+			}
+			if b.Submit != nil {
+				walkButtons([]sdk.Button{*b.Submit})
+			}
+			walkButtons(b.Buttons)
+			for _, tab := range b.Tabs {
+				out = append(out, tab.Label)
+				walkBlocks(tab.Blocks)
+			}
+		}
+	}
+	if resp.Notice != nil {
+		out = append(out, resp.Notice.Text)
+	}
+	walkBlocks(resp.Blocks)
+	return out
+}
+
+func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
+	fh := setupEnv(t)
+	fh.plans = []sdk.Plan{
+		{ID: "plan-std", Name: "基础 KVM 套餐", CPUCores: 2, MemoryMB: 2048, DiskGB: 40, Location: "CN", Active: true},
+		{ID: "plan-pro", Name: "高阶 KVM 套餐", CPUCores: 4, MemoryMB: 4096, DiskGB: 80, Location: "CN", Active: true},
+	}
+	sdFg := newMockFortiGateCustom("FGT-DEFAULT", "vipgrp-nat-233", 20, "test-bearer-token")
+	fh.fg = sdFg
+	fh.fgs["123.129.211.232"] = sdFg
+
+	// Minimal 8-field v1.3.0 config.
+	cfgMap := map[string]string{
+		"fortigate_url":       "https://123.129.211.232",
+		"fortigate_token":     "test-bearer-token",
+		"nat_public_ip":       "123.129.211.233",
+		"internal_cidr":       "100.64.100.0/22",
+		"tier_standard_plans": "plan-std",
+		"tier_pro_plans":      "plan-pro",
+	}
+
+	svcStd := fh.services["11111111-2222-3333-4444-555555555555"]
+	// Allocate + bind one slot + add one whitelist IP so all branches render.
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventServiceProvisioned}, Service: svcStd, Config: cfgMap})
+	st, _, _ := loadServiceState(svcStd.ID)
+	_ = handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svcStd, Config: cfgMap,
+		Input: map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": "22", "remark": "SSH 远程"},
+	})
+	_ = handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "wl_add", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svcStd, Config: cfgMap, Input: map[string]string{"ip": "114.80.12.34"},
+	})
+
+	// 1. Check Client Panel UI Hygiene (populated + empty whitelist states).
+	clientForbidden := []string{"飞塔", "防御网关", "vipgrp", "192.0.2.1", "src-filter", "mappedip", "审计策略", "固定不可改"}
+	for _, tab := range []string{"ports", "whitelist", "connect"} {
+		cliResp := handle(&sdk.Request{
+			Kind: sdk.KindClientPanel, Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+			Service: svcStd, Config: cfgMap, Input: map[string]string{"tab": tab},
+		})
+		assertUIContract(t, cliResp)
+		for _, s := range collectUIStrings(cliResp) {
+			for _, bad := range clientForbidden {
+				if strings.Contains(s, bad) {
+					t.Fatalf("client panel tab %q leaked internal term %q in %q", tab, bad, s)
+				}
+			}
+			if strings.ContainsAny(s, "()（）") {
+				t.Fatalf("client panel tab %q contains disallowed parentheses in %q", tab, s)
+			}
+		}
+		if tab == "ports" {
+			tabsBlk := cliResp.Blocks[1].Tabs[0]
+			var portTbl *sdk.Block
+			for i := range tabsBlk.Blocks {
+				if tabsBlk.Blocks[i].Type == "table" {
+					portTbl = &tabsBlk.Blocks[i]
+					break
+				}
+			}
+			if portTbl == nil || len(portTbl.Columns) > 3 {
+				t.Fatalf("client port table must stay compact (<= 3 columns), got %+v", portTbl)
+			}
+			for _, r := range portTbl.Rows {
+				if len(r.Buttons) > 2 {
+					t.Fatalf("client port row must stay compact (<= 2 buttons), got %d", len(r.Buttons))
+				}
+			}
+		}
+	}
+
+	// 2. Check Admin Default Meta & Default Quota Workbench actions + zero parentheses across Admin UI.
+	dqResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "default_quota_set", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap, Input: map[string]string{"port_quota": "0", "whitelist_quota": "0"},
+	})
+	assertUIContract(t, dqResp)
+	cfgParsed, _ := parseSettings(cfgMap)
+	effCfg := effectiveSettingsWithDefaultQuota(cfgParsed)
+	if effCfg.DefaultPortQuota != 0 {
+		t.Fatalf("expected default_quota_set to set unmatched quota to 0, got %d", effCfg.DefaultPortQuota)
+	}
+
+	dmResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "gw_default_meta", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap, Input: map[string]string{
+			"name": "主区域网关", "region": "华北", "vdom": "root",
+			"ext_interface": "port2", "vipgrp_prefix": "vipgrp-custom", "inbound_policy_id": "25",
+			"port_range": "20000-30000", "reserved_ports": "22,80",
+		},
+	})
+	assertUIContract(t, dmResp)
+	defGw, _ := findGatewayByID(cfgParsed, "default")
+	if defGw.Name != "主区域网关" || defGw.ExtInterface != "port2" || defGw.InboundPolicyID != 25 || defGw.PortMin != 20000 {
+		t.Fatalf("default gateway advanced meta override failed: %+v", defGw)
+	}
+
+	for _, tab := range []string{"overview", "gateways", "plans", "ledger", "pools"} {
+		r := handle(&sdk.Request{
+			Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+			Config: cfgMap, Input: map[string]string{"tab": tab},
+		})
+		assertUIContract(t, r)
+		for _, s := range collectUIStrings(r) {
+			if strings.ContainsAny(s, "()（）") {
+				t.Fatalf("admin tab %q contains disallowed parentheses in %q", tab, s)
+			}
+		}
+	}
+
+	// 3. Check Admin Service Panel zero parentheses & compact slot table (<= 4 columns, <= 2 row buttons).
+	admSvc := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Service: svcStd, Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfgMap,
+	})
+	assertUIContract(t, admSvc)
+	for _, s := range collectUIStrings(admSvc) {
+		if strings.ContainsAny(s, "()（）") {
+			t.Fatalf("admin service panel contains disallowed parentheses in %q", s)
+		}
+	}
+	var slotTbl *sdk.Block
+	for _, blk := range admSvc.Blocks {
+		if blk.Type == "tabs" && len(blk.Tabs) > 0 {
+			for i := range blk.Tabs[0].Blocks {
+				if blk.Tabs[0].Blocks[i].Type == "table" {
+					slotTbl = &blk.Tabs[0].Blocks[i]
+				}
+			}
+		}
+	}
+	if slotTbl == nil || len(slotTbl.Columns) > 4 {
+		t.Fatalf("admin service slot table must stay compact (<= 4 columns), got %+v", slotTbl)
+	}
+	for _, r := range slotTbl.Rows {
+		if len(r.Buttons) > 2 {
+			t.Fatalf("admin service slot row must stay compact (<= 2 buttons), got %d", len(r.Buttons))
+		}
 	}
 }

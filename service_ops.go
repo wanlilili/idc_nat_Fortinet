@@ -63,18 +63,19 @@ func pickFreeExtPortRange(portMin, portMax int, reserved map[int]bool, used map[
 }
 
 func resolveServiceContext(cfg *Settings, svc *sdk.Service, st *ServiceNATState) (*FortiGateway, EffectiveQuota, []PublicIPPool, error) {
-	gws := loadAllGateways(cfg)
+	effCfg := effectiveSettingsWithDefaultQuota(cfg)
+	gws := loadAllGateways(effCfg)
 	tiers := loadPlanTiers()
 	var ov *QuotaOverride
 	if st != nil {
 		ov = st.Override
 	}
-	gw, reason := ResolveGateway(cfg, svc, gws, st, tiers, ov)
+	gw, reason := ResolveGateway(effCfg, svc, gws, st, tiers, ov)
 	if gw == nil {
 		return nil, EffectiveQuota{DisabledReason: reason}, nil, errors.New(reason)
 	}
-	pools := loadIPPoolsForGateway(cfg, gw)
-	eq := ResolveQuotaForGateway(cfg, svc, gw, tiers, ov, pools)
+	pools := loadIPPoolsForGateway(effCfg, gw)
+	eq := ResolveQuotaForGateway(effCfg, svc, gw, tiers, ov, pools)
 	if !eq.Enabled {
 		return gw, eq, pools, errors.New(eq.DisabledReason)
 	}
@@ -309,7 +310,7 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 	if len(addedPorts) > 0 {
 		sort.Ints(addedPorts)
 		portsText := joinInts(addedPorts)
-		detail := fmt.Sprintf("[%s] 自动随机分配 %d 个固定外部端口 (%s): %s", gw.Name, len(addedPorts), eq.PublicIP, portsText)
+		detail := fmt.Sprintf("%s 分配 %d 个固定公网端口 %s：%s", gw.Name, len(addedPorts), eq.PublicIP, portsText)
 		host.Audit("nat.slots.allocate", "service", svc.ID, detail, "ok")
 		appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "分配固定端口", detail, "info")
 	}
@@ -327,7 +328,7 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	}
 	// Defense in depth: reject explicit non-staff attempt to tamper with ext_port if submitted.
 	if !actorIsStaff && TrimInput(input, "ext_port") != "" {
-		return nil, errors.New("外部公网端口由系统固定分配，仅管理员可修改外部端口")
+		return nil, errors.New("公网端口由系统固定分配，仅限管理员调整")
 	}
 	slotID := TrimInput(input, "slot_id")
 	if slotID == "" {
@@ -532,7 +533,7 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("[%s] 绑定 %s %s:%d → %s:%d (%s)", gw.Name, ProtocolLabel(updated.Protocol), updated.ExtIP, updated.ExtPort, updated.IntIP, updated.IntPort, updated.Remark)
+	detail := strings.TrimSpace(fmt.Sprintf("%s 绑定 %s %s:%d 转至 %s:%d %s", gw.Name, ProtocolLabel(updated.Protocol), updated.ExtIP, updated.ExtPort, updated.IntIP, updated.IntPort, updated.Remark))
 	host.Audit("nat.slot.bind", "service", svc.ID, detail, "ok")
 	appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "配置内网端口", detail, "success")
 	return updated, nil
@@ -639,9 +640,9 @@ func UnbindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("[%s] 清空转发 %s:%d（固定外网端口已保留）", gw.Name, cleared.ExtIP, cleared.ExtPort)
+	detail := fmt.Sprintf("%s 停用转发 %s:%d，固定公网端口已保留", gw.Name, cleared.ExtIP, cleared.ExtPort)
 	host.Audit("nat.slot.unbind", "service", svc.ID, detail, "ok")
-	appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "清空槽位转发", detail, "warning")
+	appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "停用槽位转发", detail, "warning")
 	return cleared, nil
 }
 
@@ -884,9 +885,9 @@ func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID 
 	if err != nil {
 		return nil, 0, err
 	}
-	detail := fmt.Sprintf("[%s] 管理员调整外网端口 %s:%d → %d", gw.Name, updated.ExtIP, oldPort, updated.ExtPort)
+	detail := fmt.Sprintf("%s 调整公网端口 %s:%d 至 %d", gw.Name, updated.ExtIP, oldPort, updated.ExtPort)
 	host.Audit("nat.admin.extport", "service", svc.ID, detail, "ok")
-	appendAuditLogWithGw(staffLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "改外网端口", detail, "info")
+	appendAuditLogWithGw(staffLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "调整公网端口", detail, "info")
 	return updated, oldPort, nil
 }
 
@@ -997,9 +998,9 @@ func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("[%s] 管理员新增固定外网端口 %s:%d", gw.Name, added.ExtIP, added.ExtPort)
+	detail := fmt.Sprintf("%s 新增公网端口 %s:%d", gw.Name, added.ExtIP, added.ExtPort)
 	host.Audit("nat.admin.slot_add", "service", svc.ID, detail, "ok")
-	appendAuditLogWithGw(staffLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "新增外网端口", detail, "success")
+	appendAuditLogWithGw(staffLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "新增公网端口", detail, "success")
 	return added, nil
 }
 
@@ -1076,9 +1077,9 @@ func AdminDeleteSlot(cfg *Settings, svcID, hostname, staffLabel, slotID string) 
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("[%s] 管理员删除固定外网端口槽位 %s:%d", gw.Name, target.ExtIP, target.ExtPort)
+	detail := fmt.Sprintf("%s 删除公网端口槽位 %s:%d", gw.Name, target.ExtIP, target.ExtPort)
 	host.Audit("nat.admin.slot_delete", "service", svcID, detail, "ok")
-	appendAuditLogWithGw(staffLabel, svcID, hostname, gw.ID, gw.Name, "删除外网槽位", detail, "warning")
+	appendAuditLogWithGw(staffLabel, svcID, hostname, gw.ID, gw.Name, "删除端口槽位", detail, "warning")
 	return target, nil
 }
 
@@ -1184,11 +1185,11 @@ func ReplaceWhitelistIPs(cfg *Settings, svc *sdk.Service, actorLabel string, act
 		return fmt.Errorf("白名单数量超出套餐配额：提交了 %d 个，当前套餐最多允许 %d 个", len(parsed), eq.WhitelistQuota)
 	}
 	sort.Strings(parsed)
-	detail := "批量更新白名单 (" + strconv.Itoa(len(parsed)) + " 个)"
+	detail := "批量更新白名单 " + strconv.Itoa(len(parsed)) + " 项"
 	if len(parsed) > 0 {
-		detail += ": " + strings.Join(parsed, ", ")
+		detail += "：" + strings.Join(parsed, ", ")
 	} else {
-		detail += " -> 已清空并锁定"
+		detail += "，已清空"
 	}
 	return applyWhitelistUpdate(cfg, svc, gw, pools, actorLabel, parsed, eq, detail)
 }
@@ -1421,7 +1422,7 @@ func SyncServiceToFortiGate(cfg *Settings, svc *sdk.Service, actorLabel string) 
 		if err := saveServiceState(st); err != nil {
 			return err
 		}
-		appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "同步飞塔", fmt.Sprintf("全量校对 %d 条激活映射", synced), "info")
+		appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "同步规则", fmt.Sprintf("全量校对 %d 条已启用规则", synced), "info")
 		return nil
 	})
 }
@@ -1436,7 +1437,7 @@ func RunGatewayHealthCheck(cfg *Settings, gw *FortiGateway) *FortiHealthSnapshot
 		snap.GatewayName = gw.Name
 	} else {
 		snap.GatewayID = "default"
-		snap.GatewayName = "默认飞塔网关"
+		snap.GatewayName = "默认网关"
 	}
 	fc, err := newFortiClientForGateway(gw)
 	if err != nil {
@@ -1673,9 +1674,9 @@ func CleanupOrphanVIPForGateway(cfg *Settings, gatewayID, vipName, extIP, actorL
 	if err := fc.DeleteVIP(vipName); err != nil {
 		return err
 	}
-	detail := fmt.Sprintf("[%s] 清理孤儿 VIP %s (%s)", gw.Name, vipName, extIP)
+	detail := fmt.Sprintf("%s 清理游离规则 %s · %s", gw.Name, vipName, extIP)
 	host.Audit("nat.orphan.cleanup", "vip", vipName, detail, "ok")
-	appendAuditLogWithGw(actorLabel, "", "", gw.ID, gw.Name, "清理孤儿 VIP", detail, "warning")
+	appendAuditLogWithGw(actorLabel, "", "", gw.ID, gw.Name, "清理游离规则", detail, "warning")
 	return nil
 }
 

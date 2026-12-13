@@ -251,7 +251,7 @@ func terminateServiceNAT(cfg *Settings, svc *sdk.Service) error {
 		return fmt.Errorf("%s", st.SyncError)
 	}
 	_ = host.KVDelete(svcKVKey(svc.ID))
-	desc := fmt.Sprintf("服务销户自动回收 %d 个固定外部端口槽位（清理 %d 条激活 VIP）", totalSlots, mappedSlots)
+	desc := fmt.Sprintf("服务销户自动回收 %d 个公网端口槽位 · 清理 %d 条已启用规则", totalSlots, mappedSlots)
 	host.Audit("nat.service.terminated", "service", svc.ID, desc, "ok")
 	appendAuditLogWithGw("system", svc.ID, svc.Hostname, st.GatewayID, st.GatewayName, "销户清理", desc, "warning")
 	return nil

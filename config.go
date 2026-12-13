@@ -85,16 +85,32 @@ type FortiGateway struct {
 	IsDefault        bool     `json:"is_default,omitempty"`
 }
 
-// DefaultGatewayMeta stores optional workbench overrides (friendly name/region/bindings/enable toggle)
-// for the "default" gateway sourced from plugin system settings.
+// DefaultGatewayMeta stores optional workbench overrides (friendly name, region, node bindings,
+// and advanced gateway parameters) for the default gateway configured via plugin settings.
 type DefaultGatewayMeta struct {
-	Name      string   `json:"name,omitempty"`
-	Region    string   `json:"region,omitempty"`
-	NodeIDs   []string `json:"node_ids,omitempty"`
-	Locations []string `json:"locations,omitempty"`
-	Disabled  bool     `json:"disabled,omitempty"`
-	Note      string   `json:"note,omitempty"`
-	UpdatedAt string   `json:"updated_at,omitempty"`
+	Name             string   `json:"name,omitempty"`
+	Region           string   `json:"region,omitempty"`
+	NodeIDs          []string `json:"node_ids,omitempty"`
+	Locations        []string `json:"locations,omitempty"`
+	VDOM             string   `json:"vdom,omitempty"`
+	ExtInterface     string   `json:"ext_interface,omitempty"`
+	VIPGrpPrefix     string   `json:"vipgrp_prefix,omitempty"`
+	InboundPolicyID  *int     `json:"inbound_policy_id,omitempty"`
+	PortMin          int      `json:"port_min,omitempty"`
+	PortMax          int      `json:"port_max,omitempty"`
+	ReservedPortsRaw string   `json:"reserved_ports,omitempty"`
+	InternalCIDR     string   `json:"internal_cidr,omitempty"`
+	Disabled         bool     `json:"disabled,omitempty"`
+	Note             string   `json:"note,omitempty"`
+	UpdatedAt        string   `json:"updated_at,omitempty"`
+}
+
+// DefaultQuotaConfig stores unmatched-plan default quotas managed inside the Workbench.
+type DefaultQuotaConfig struct {
+	Configured     bool   `json:"configured,omitempty"`
+	PortQuota      int    `json:"port_quota"`
+	WhitelistQuota int    `json:"whitelist_quota"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
 func (g *FortiGateway) EffectiveVDOM() string {
@@ -165,30 +181,30 @@ func (g *FortiGateway) Hostname() string {
 
 func (g *FortiGateway) ReadyForAPI() error {
 	if g == nil {
-		return errors.New("未匹配到可用的飞塔网关")
+		return errors.New("未匹配到可用网关")
 	}
 	if !g.Enabled {
-		return fmt.Errorf("飞塔网关「%s」处于停用状态", g.Name)
+		return fmt.Errorf("网关 %s 当前处于停用状态", g.Name)
 	}
 	return g.ReadyForCleanupAPI()
 }
 
 func (g *FortiGateway) ReadyForCleanupAPI() error {
 	if g == nil {
-		return errors.New("未匹配到可用的飞塔网关")
+		return errors.New("未匹配到可用网关")
 	}
 	if strings.TrimSpace(g.URL) == "" {
-		return fmt.Errorf("飞塔网关「%s」尚未配置 HTTPS 管理地址", g.Name)
+		return fmt.Errorf("网关 %s 尚未配置管理地址", g.Name)
 	}
 	u, err := url.Parse(strings.TrimSpace(g.URL))
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-		return fmt.Errorf("飞塔网关「%s」管理地址 %q 必须是以 https:// 开头的有效地址", g.Name, g.URL)
+		return fmt.Errorf("网关 %s 管理地址 %q 必须以 https:// 开头", g.Name, g.URL)
 	}
 	if strings.TrimSpace(g.Token) == "" {
-		return fmt.Errorf("飞塔网关「%s」尚未配置 REST API Token", g.Name)
+		return fmt.Errorf("网关 %s 尚未配置接口访问令牌", g.Name)
 	}
 	if strings.TrimSpace(g.NATPublicIP) == "" {
-		return fmt.Errorf("飞塔网关「%s」尚未配置默认 NAT 公网入口 IP", g.Name)
+		return fmt.Errorf("网关 %s 尚未配置公网入口地址", g.Name)
 	}
 	return nil
 }
@@ -263,7 +279,12 @@ func parseSettings(raw map[string]string) (*Settings, error) {
 		s.ExtInterface = "port1"
 	}
 	if s.VIPGrpPrefix == "" {
-		s.VIPGrpPrefix = "vipgrp-nat-233"
+		parts := strings.Split(s.NATPublicIP, ".")
+		if len(parts) == 4 && parts[3] != "" {
+			s.VIPGrpPrefix = "vipgrp-nat-" + parts[3]
+		} else {
+			s.VIPGrpPrefix = "vipgrp-nat-233"
+		}
 	}
 
 	if v := strings.TrimSpace(raw["inbound_policy_id"]); v != "" {
@@ -758,7 +779,7 @@ func ResolveGateway(cfg *Settings, svc *sdk.Service, gws []FortiGateway, st *Ser
 func ResolveQuota(cfg *Settings, svc *sdk.Service, tiers map[string]PlanTierRule, override *QuotaOverride, pools []PublicIPPool) EffectiveQuota {
 	gw := &FortiGateway{
 		ID:               "default",
-		Name:             "默认飞塔网关",
+		Name:             "默认网关",
 		URL:              cfg.FortigateURL,
 		Token:            cfg.FortigateToken,
 		CAPEM:            cfg.FortigateCAPEM,
@@ -775,7 +796,7 @@ func ResolveQuota(cfg *Settings, svc *sdk.Service, tiers map[string]PlanTierRule
 		IsDefault:        true,
 	}
 	if len(cfg.Nodes) > 0 && svc != nil && !cfg.Nodes[svc.Node.ID] {
-		return EffectiveQuota{DisabledReason: "所在节点未启用飞塔 NAT 映射"}
+		return EffectiveQuota{DisabledReason: "当前节点未开启端口映射功能"}
 	}
 	return ResolveQuotaForGateway(cfg, svc, gw, tiers, override, pools)
 }
@@ -786,7 +807,7 @@ func ResolveQuotaForGateway(cfg *Settings, svc *sdk.Service, gw *FortiGateway, t
 		return EffectiveQuota{DisabledReason: "缺少服务上下文"}
 	}
 	if gw == nil {
-		return EffectiveQuota{DisabledReason: "所在节点未绑定可用的飞塔网关"}
+		return EffectiveQuota{DisabledReason: "当前节点未绑定可用网关"}
 	}
 	eq := EffectiveQuota{
 		GatewayID:    gw.ID,
@@ -803,17 +824,17 @@ func ResolveQuotaForGateway(cfg *Settings, svc *sdk.Service, gw *FortiGateway, t
 		eq.PortQuota = override.PortQuota
 		eq.WhitelistQuota = override.WhitelistQuota
 		eq.TierSource = "override"
-		eq.TierLabel = fmt.Sprintf("特批配额 (%d端口 / %d白名单)", eq.PortQuota, eq.WhitelistQuota)
+		eq.TierLabel = "专属配额"
 		if override.PublicIP != "" {
 			eq.PublicIP = override.PublicIP
 		}
 	case override != nil && override.Disabled:
-		eq.DisabledReason = "管理员已关闭此实例的 NAT 映射权限"
+		eq.DisabledReason = "当前实例已关闭端口映射功能"
 		return eq
 	default:
 		if r, ok := tiers[svc.PlanID]; ok && svc.PlanID != "" {
 			if r.PortQuota <= 0 {
-				eq.DisabledReason = "当前套餐已关闭 NAT 端口映射"
+				eq.DisabledReason = "当前套餐不包含端口映射功能"
 				return eq
 			}
 			eq.Enabled = true
@@ -823,7 +844,7 @@ func ResolveQuotaForGateway(cfg *Settings, svc *sdk.Service, gw *FortiGateway, t
 			if r.Label != "" {
 				eq.TierLabel = r.Label
 			} else {
-				eq.TierLabel = fmt.Sprintf("%d 端口 / %d 白名单", eq.PortQuota, eq.WhitelistQuota)
+				eq.TierLabel = "标准配额"
 			}
 			if r.PublicIP != "" {
 				eq.PublicIP = r.PublicIP
@@ -833,21 +854,21 @@ func ResolveQuotaForGateway(cfg *Settings, svc *sdk.Service, gw *FortiGateway, t
 			eq.PortQuota = 10
 			eq.WhitelistQuota = 5
 			eq.TierSource = "pro"
-			eq.TierLabel = "高阶套餐 (10端口 / 5白名单)"
+			eq.TierLabel = "高阶套餐"
 		} else if cfg.StandardPlans[svc.PlanID] && svc.PlanID != "" {
 			eq.Enabled = true
 			eq.PortQuota = 5
 			eq.WhitelistQuota = 3
 			eq.TierSource = "standard"
-			eq.TierLabel = "基础套餐 (5端口 / 3白名单)"
+			eq.TierLabel = "基础套餐"
 		} else if cfg.DefaultPortQuota > 0 {
 			eq.Enabled = true
 			eq.PortQuota = cfg.DefaultPortQuota
 			eq.WhitelistQuota = cfg.DefaultWhitelistQuota
 			eq.TierSource = "default"
-			eq.TierLabel = fmt.Sprintf("默认档位 (%d端口 / %d白名单)", eq.PortQuota, eq.WhitelistQuota)
+			eq.TierLabel = "默认档位"
 		} else {
-			eq.DisabledReason = "当前套餐不包含 NAT 端口映射服务"
+			eq.DisabledReason = "当前套餐不包含端口映射服务"
 			return eq
 		}
 	}

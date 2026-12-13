@@ -13,6 +13,7 @@ const (
 	kvSvcPrefix       = "svc:"
 	kvPortPrefix      = "port:"
 	kvKeyPlanTiers    = "cfg:plan_tiers"
+	kvKeyDefaultQuota = "cfg:default_quota"
 	kvKeyIPPools      = "cfg:ip_pools"
 	kvKeyGateways     = "cfg:gateways"
 	kvKeyDefaultGw    = "cfg:gw_default_meta"
@@ -457,6 +458,36 @@ func saveIPPools(pools []PublicIPPool) error {
 	return host.KVSet(kvKeyIPPools, string(b))
 }
 
+func loadDefaultQuotaConfig() DefaultQuotaConfig {
+	var dc DefaultQuotaConfig
+	if raw, ok, err := host.KVGet(kvKeyDefaultQuota); err == nil && ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &dc)
+	}
+	return dc
+}
+
+func saveDefaultQuotaConfig(dc DefaultQuotaConfig) error {
+	b, err := json.Marshal(dc)
+	if err != nil {
+		return err
+	}
+	return host.KVSet(kvKeyDefaultQuota, string(b))
+}
+
+func effectiveSettingsWithDefaultQuota(cfg *Settings) *Settings {
+	if cfg == nil {
+		return nil
+	}
+	dc := loadDefaultQuotaConfig()
+	if !dc.Configured {
+		return cfg
+	}
+	cp := *cfg
+	cp.DefaultPortQuota = dc.PortQuota
+	cp.DefaultWhitelistQuota = dc.WhitelistQuota
+	return &cp
+}
+
 func loadDefaultGatewayMeta() DefaultGatewayMeta {
 	var m DefaultGatewayMeta
 	if raw, ok, err := host.KVGet(kvKeyDefaultGw); err == nil && ok && raw != "" {
@@ -504,7 +535,7 @@ func saveExtraGateways(gws []FortiGateway) error {
 func buildDefaultGateway(cfg *Settings, meta *DefaultGatewayMeta) FortiGateway {
 	gw := FortiGateway{
 		ID:               "default",
-		Name:             "默认飞塔网关",
+		Name:             "默认网关",
 		URL:              cfg.FortigateURL,
 		Token:            cfg.FortigateToken,
 		CAPEM:            cfg.FortigateCAPEM,
@@ -518,7 +549,7 @@ func buildDefaultGateway(cfg *Settings, meta *DefaultGatewayMeta) FortiGateway {
 		ReservedPortsRaw: cfg.ReservedPortsRaw,
 		NodeIDs:          sortedSetKeys(cfg.Nodes),
 		Enabled:          true,
-		Note:             "插件系统设置主网关",
+		Note:             "主系统配置网关",
 		IsDefault:        true,
 	}
 	if cfg.InternalCIDR != nil {
@@ -534,6 +565,28 @@ func buildDefaultGateway(cfg *Settings, meta *DefaultGatewayMeta) FortiGateway {
 		}
 		if len(meta.Locations) > 0 {
 			gw.Locations = append([]string(nil), meta.Locations...)
+		}
+		if strings.TrimSpace(meta.VDOM) != "" {
+			gw.VDOM = strings.TrimSpace(meta.VDOM)
+		}
+		if strings.TrimSpace(meta.ExtInterface) != "" {
+			gw.ExtInterface = strings.TrimSpace(meta.ExtInterface)
+		}
+		if strings.TrimSpace(meta.VIPGrpPrefix) != "" {
+			gw.VIPGrpPrefix = strings.TrimSpace(meta.VIPGrpPrefix)
+		}
+		if meta.InboundPolicyID != nil && *meta.InboundPolicyID >= 0 {
+			gw.InboundPolicyID = *meta.InboundPolicyID
+		}
+		if meta.PortMin >= 1 && meta.PortMax <= 65535 && meta.PortMin <= meta.PortMax {
+			gw.PortMin = meta.PortMin
+			gw.PortMax = meta.PortMax
+		}
+		if meta.ReservedPortsRaw != "" {
+			gw.ReservedPortsRaw = meta.ReservedPortsRaw
+		}
+		if strings.TrimSpace(meta.InternalCIDR) != "" {
+			gw.InternalCIDR = strings.TrimSpace(meta.InternalCIDR)
 		}
 		gw.Enabled = !meta.Disabled
 		if strings.TrimSpace(meta.Note) != "" {

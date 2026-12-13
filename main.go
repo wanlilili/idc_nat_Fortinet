@@ -16,8 +16,8 @@ func handle(req *sdk.Request) *sdk.Response {
 				Blocks: []sdk.Block{{
 					Type:  "callout",
 					Tone:  "warning",
-					Title: "NAT 映射插件配置待完善",
-					Text:  "请联系管理员检查插件参数配置（" + err.Error() + "）。",
+					Title: "服务配置待完善",
+					Text:  "请联系管理员核对插件参数配置：" + err.Error(),
 				}},
 			}
 		case sdk.KindAdminPage, sdk.KindAdminServicePanel:
@@ -25,14 +25,15 @@ func handle(req *sdk.Request) *sdk.Response {
 				Blocks: []sdk.Block{{
 					Type:  "callout",
 					Tone:  "danger",
-					Title: "插件设置存在错误，请先在「插件管理 → 设置」中修正",
-					Text:  err.Error(),
+					Title: "插件配置参数异常",
+					Text:  "请前往插件设置修正以下参数：" + err.Error(),
 				}},
 			}
 		default:
 			return &sdk.Response{Error: "invalid config: " + err.Error()}
 		}
 	}
+	cfg = effectiveSettingsWithDefaultQuota(cfg)
 
 	switch req.Kind {
 	case sdk.KindClientPanel:

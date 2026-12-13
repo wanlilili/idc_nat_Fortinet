@@ -144,11 +144,11 @@ func translateHTTPError(err error) error {
 	low := strings.ToLower(msg)
 	switch {
 	case strings.Contains(low, "x509") || strings.Contains(low, "certificate") || strings.Contains(low, "ip sans") || strings.Contains(low, "unknown authority"):
-		return fmt.Errorf("飞塔 HTTPS 证书校验失败 (%s)。宿主永不关闭 TLS 校验：请使用仓库 scripts/setup-fortigate-tls 脚本为飞塔签发含 IP SAN 的证书，并将 CA PEM 填入插件设置「飞塔 CA 根证书」", msg)
+		return fmt.Errorf("网关 HTTPS 证书校验失败，请使用 scripts/setup-fortigate-tls 签发含 IP SAN 的证书并在设置中填写信任根证书 PEM：%s", msg)
 	case strings.Contains(low, "not allowed to connect"):
-		return fmt.Errorf("宿主拒绝连接飞塔地址 (%s)。请在插件系统设置中将此 https:// 地址加入「默认飞塔地址 (fortigate_url)」或「扩展飞塔节点 HTTPS 白名单 (extra_fortigate_urls)」并保存", msg)
+		return fmt.Errorf("宿主安全策略拒绝连接 %s，请将该 HTTPS 地址保存至插件设置中的网关地址或扩展白名单", msg)
 	default:
-		return fmt.Errorf("请求飞塔 API 失败: %s", msg)
+		return fmt.Errorf("请求网关接口失败: %s", msg)
 	}
 }
 
