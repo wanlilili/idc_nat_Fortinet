@@ -50,10 +50,28 @@ type PublicIPPool struct {
 	Note         string `json:"note,omitempty"`
 }
 
-// PortMappingRecord stores one logical NAT rule for a VM (tcp, udp, or tcp_udp).
-type PortMappingRecord struct {
+// PortSlot represents one pre-allocated fixed external port assigned to a VM.
+// Customers can bind/edit/unbind only its internal port/protocol/remark; only admins
+// may alter ExtIP / ExtPort or add/remove slots.
+type PortSlot struct {
+	ID          string   `json:"id"`
+	ExtIP       string   `json:"ext_ip"`
+	ExtPort     int      `json:"ext_port"`
+	Mapped      bool     `json:"mapped"`
+	Protocol    string   `json:"protocol,omitempty"` // tcp, udp, tcp_udp
+	IntIP       string   `json:"int_ip,omitempty"`
+	IntPort     int      `json:"int_port,omitempty"`
+	VIPNames    []string `json:"vip_names,omitempty"`
+	VIPGroup    string   `json:"vip_group,omitempty"`
+	Remark      string   `json:"remark,omitempty"`
+	AllocatedAt string   `json:"allocated_at"`
+	UpdatedAt   string   `json:"updated_at,omitempty"`
+}
+
+// legacyPortMapping is kept solely to transparently upgrade v1.0.0 KV records into PortSlot.
+type legacyPortMapping struct {
 	ID        string   `json:"id"`
-	Protocol  string   `json:"protocol"` // tcp, udp, tcp_udp
+	Protocol  string   `json:"protocol"`
 	ExtIP     string   `json:"ext_ip"`
 	ExtPort   int      `json:"ext_port"`
 	IntIP     string   `json:"int_ip"`
@@ -66,36 +84,87 @@ type PortMappingRecord struct {
 
 // ServiceNATState stores a VM's complete NAT state in KV under key `svc:<service_id>`.
 type ServiceNATState struct {
-	ServiceID  string              `json:"service_id"`
-	Hostname   string              `json:"hostname,omitempty"`
-	VMID       int32               `json:"vmid,omitempty"`
-	UserID     string              `json:"user_id,omitempty"`
-	UserEmail  string              `json:"user_email,omitempty"`
-	PlanID     string              `json:"plan_id,omitempty"`
-	PlanName   string              `json:"plan_name,omitempty"`
-	InternalIP string              `json:"internal_ip,omitempty"`
-	PublicIP   string              `json:"public_ip,omitempty"`
-	Suspended  bool                `json:"suspended,omitempty"`
-	Whitelist  []string            `json:"whitelist,omitempty"`
-	Mappings   []PortMappingRecord `json:"mappings,omitempty"`
-	Override   *QuotaOverride      `json:"override,omitempty"`
-	LastSyncAt string              `json:"last_sync_at,omitempty"`
-	LastSyncOK bool                `json:"last_sync_ok,omitempty"`
-	SyncError  string              `json:"sync_error,omitempty"`
+	ServiceID      string              `json:"service_id"`
+	Hostname       string              `json:"hostname,omitempty"`
+	VMID           int32               `json:"vmid,omitempty"`
+	UserID         string              `json:"user_id,omitempty"`
+	UserEmail      string              `json:"user_email,omitempty"`
+	PlanID         string              `json:"plan_id,omitempty"`
+	PlanName       string              `json:"plan_name,omitempty"`
+	InternalIP     string              `json:"internal_ip,omitempty"`
+	PublicIP       string              `json:"public_ip,omitempty"`
+	Suspended      bool                `json:"suspended,omitempty"`
+	Whitelist      []string            `json:"whitelist,omitempty"`
+	Slots          []PortSlot          `json:"slots,omitempty"`
+	LegacyMappings []legacyPortMapping `json:"mappings,omitempty"`
+	Override       *QuotaOverride      `json:"override,omitempty"`
+	LastSyncAt     string              `json:"last_sync_at,omitempty"`
+	LastSyncOK     bool                `json:"last_sync_ok,omitempty"`
+	SyncError      string              `json:"sync_error,omitempty"`
+}
+
+func (st *ServiceNATState) MappedCount() int {
+	n := 0
+	for _, s := range st.Slots {
+		if s.Mapped {
+			n++
+		}
+	}
+	return n
+}
+
+func (st *ServiceNATState) sortSlots() {
+	sort.Slice(st.Slots, func(i, j int) bool {
+		if st.Slots[i].ExtIP == st.Slots[j].ExtIP {
+			return st.Slots[i].ExtPort < st.Slots[j].ExtPort
+		}
+		return st.Slots[i].ExtIP < st.Slots[j].ExtIP
+	})
+}
+
+func (st *ServiceNATState) migrateLegacyMappings() {
+	if len(st.LegacyMappings) == 0 {
+		return
+	}
+	seen := make(map[int]bool, len(st.Slots))
+	for _, s := range st.Slots {
+		seen[s.ExtPort] = true
+	}
+	for _, m := range st.LegacyMappings {
+		if seen[m.ExtPort] {
+			continue
+		}
+		st.Slots = append(st.Slots, PortSlot{
+			ID:          m.ID,
+			ExtIP:       m.ExtIP,
+			ExtPort:     m.ExtPort,
+			Mapped:      true,
+			Protocol:    m.Protocol,
+			IntIP:       m.IntIP,
+			IntPort:     m.IntPort,
+			VIPNames:    m.VIPNames,
+			VIPGroup:    m.VIPGroup,
+			Remark:      m.Remark,
+			AllocatedAt: m.CreatedAt,
+			UpdatedAt:   m.CreatedAt,
+		})
+	}
+	st.LegacyMappings = nil
 }
 
 // PortLeaseRecord occupies `port:<extIP>:<extPort>` for O(1) cross-tenant uniqueness checks.
 type PortLeaseRecord struct {
 	ServiceID string   `json:"service_id"`
 	Hostname  string   `json:"hostname,omitempty"`
-	MappingID string   `json:"mapping_id"`
-	Protocol  string   `json:"protocol"`
+	SlotID    string   `json:"slot_id"`
+	Mapped    bool     `json:"mapped"`
+	Protocol  string   `json:"protocol,omitempty"`
 	ExtIP     string   `json:"ext_ip"`
 	ExtPort   int      `json:"ext_port"`
-	IntIP     string   `json:"int_ip"`
-	IntPort   int      `json:"int_port"`
-	VIPNames  []string `json:"vip_names"`
-	VIPGroup  string   `json:"vip_group"`
+	IntIP     string   `json:"int_ip,omitempty"`
+	IntPort   int      `json:"int_port,omitempty"`
+	VIPNames  []string `json:"vip_names,omitempty"`
+	VIPGroup  string   `json:"vip_group,omitempty"`
 	CreatedAt string   `json:"created_at"`
 }
 
@@ -168,20 +237,17 @@ func loadServiceState(serviceID string) (*ServiceNATState, bool, error) {
 	if st.ServiceID == "" {
 		st.ServiceID = serviceID
 	}
-	sort.Slice(st.Mappings, func(i, j int) bool {
-		if st.Mappings[i].ExtIP == st.Mappings[j].ExtIP {
-			return st.Mappings[i].ExtPort < st.Mappings[j].ExtPort
-		}
-		return st.Mappings[i].ExtIP < st.Mappings[j].ExtIP
-	})
+	st.migrateLegacyMappings()
+	st.sortSlots()
 	return &st, true, nil
 }
 
 func saveServiceState(st *ServiceNATState) error {
-	if len(st.Mappings) == 0 && len(st.Whitelist) == 0 && !st.Suspended && st.Override == nil {
-		// Keep empty record clean or delete? Retaining metadata-less empty records avoids bloat on delete.
+	st.LegacyMappings = nil
+	if len(st.Slots) == 0 && len(st.Whitelist) == 0 && !st.Suspended && st.Override == nil {
 		return host.KVDelete(svcKVKey(st.ServiceID))
 	}
+	st.sortSlots()
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -206,6 +272,8 @@ func loadAllServiceStates() ([]*ServiceNATState, error) {
 		}
 		var st ServiceNATState
 		if json.Unmarshal([]byte(raw), &st) == nil {
+			st.migrateLegacyMappings()
+			st.sortSlots()
 			out = append(out, &st)
 		}
 	}
@@ -280,7 +348,6 @@ func loadIPPools(cfg *Settings) []PublicIPPool {
 	if raw, ok, err := host.KVGet(kvKeyIPPools); err == nil && ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &pools)
 	}
-	// Ensure default configured nat_public_ip always appears at index 0.
 	foundPrimary := false
 	for i := range pools {
 		if pools[i].IP == cfg.NATPublicIP {

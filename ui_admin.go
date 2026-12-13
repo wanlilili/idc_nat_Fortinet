@@ -14,6 +14,10 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 	searchQuery := TrimInput(req.Input, "query")
 	staffLabel := actorName(req)
 
+	if req.Action != "" && req.Action != "refresh" && req.Action != "ledger_search" && req.Actor.Type != "staff" {
+		return &sdk.Response{UserError: "仅管理员账号可执行后台配置变更"}
+	}
+
 	switch req.Action {
 	case "", "refresh":
 		if activeTab == "" {
@@ -66,7 +70,7 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 		ports, err1 := strconv.Atoi(TrimInput(req.Input, "ports"))
 		wl, err2 := strconv.Atoi(TrimInput(req.Input, "wl"))
 		if err1 != nil || err2 != nil || ports < 0 || ports > 1000 || wl < 0 || wl > 200 {
-			return &sdk.Response{UserError: "端口配额需在 0–1000，白名单配额需在 0–200"}
+			return &sdk.Response{UserError: "固定端口配额需在 0–1000，白名单配额需在 0–200"}
 		}
 		pubIP := TrimInput(req.Input, "public_ip")
 		if pubIP != "" {
@@ -81,7 +85,7 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 			if ports == 0 {
 				label = "已禁用 NAT 映射"
 			} else {
-				label = fmt.Sprintf("%d 端口 / %d 白名单", ports, wl)
+				label = fmt.Sprintf("%d 固定端口 / %d 白名单", ports, wl)
 			}
 		}
 		tiers := loadPlanTiers()
@@ -117,6 +121,9 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 		if err != nil {
 			return &sdk.Response{UserError: "读取服务失败：" + err.Error()}
 		}
+		if _, err := EnsureServiceSlots(cfg, svc, staffLabel); err != nil {
+			return &sdk.Response{UserError: "补充槽位失败：" + err.Error()}
+		}
 		if err := SyncServiceToFortiGate(cfg, svc, staffLabel); err != nil {
 			return &sdk.Response{UserError: "同步失败：" + err.Error()}
 		}
@@ -133,7 +140,7 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 			return &sdk.Response{UserError: "清理失败：" + err.Error()}
 		}
 		_, _ = ScanReconcile(cfg)
-		return renderAdminPage(cfg, "ledger", searchQuery, &sdk.Notice{Tone: "warning", Text: "已强制销毁该实例全部 VIP 并释放公网端口"}, "admin purge "+sid)
+		return renderAdminPage(cfg, "ledger", searchQuery, &sdk.Notice{Tone: "warning", Text: "已强制销毁该实例全部 VIP 并释放全部固定端口租约"}, "admin purge "+sid)
 
 	case "pool_add":
 		ip, err := ValidatePublicIPv4(TrimInput(req.Input, "ip"))
@@ -185,7 +192,7 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 		}
 		used, _ := loadUsedPorts(ip)
 		if len(used) > 0 {
-			return &sdk.Response{UserError: fmt.Sprintf("入口 %s 仍有 %d 个已分配端口，请先清理后再移除", ip, len(used))}
+			return &sdk.Response{UserError: fmt.Sprintf("入口 %s 仍有 %d 个已分配固定端口，请先清理后再移除", ip, len(used))}
 		}
 		pools := loadIPPools(cfg)
 		var next []PublicIPPool
@@ -213,10 +220,12 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 		health = RunHealthCheck(cfg)
 	}
 
-	totalMappings := 0
+	totalSlots := 0
+	totalMapped := 0
 	totalWhitelist := 0
 	for _, st := range states {
-		totalMappings += len(st.Mappings)
+		totalSlots += len(st.Slots)
+		totalMapped += st.MappedCount()
 		totalWhitelist += len(st.Whitelist)
 	}
 
@@ -227,7 +236,7 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 		if health != nil && health.OK {
 			apiStatus = fmt.Sprintf("在线 · %s (%s)", emptyFallback(health.Hostname, "FortiGate"), emptyFallback(health.Version, "v7.4+"))
 			apiTone = "success"
-			subText = fmt.Sprintf("入站策略 Policy #%d · 主入口 %s · 端口池 %d–%d", cfg.InboundPolicyID, cfg.NATPublicIP, cfg.PortMin, cfg.PortMax)
+			subText = fmt.Sprintf("入站策略 Policy #%d · 主入口 %s · 随机端口池 %d–%d（外网端口仅管理员可改）", cfg.InboundPolicyID, cfg.NATPublicIP, cfg.PortMin, cfg.PortMax)
 		} else if health != nil && health.Error != "" {
 			apiStatus = "连接异常 · 需排查 TLS/Token"
 			apiTone = "danger"
@@ -241,22 +250,22 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 	hero := &sdk.HeroSpec{
 		Icon:        "Shield",
 		Eyebrow:     "FortiGate VM REST API 管理后台",
-		Title:       "飞塔 NAT 端口映射总控台",
+		Title:       "飞塔 NAT 固定端口与白名单总控台",
 		Subtitle:    subText,
 		StatusLabel: apiStatus,
 		StatusTone:  apiTone,
-		Badges:      []string{"v7.4+ REST", "严格 /32 白名单", "900 VIP/组自动分桶", "零 L3 步进验证"},
+		Badges:      []string{"10000-65535 固定随机分配", "客户仅改内网口", "管理员独控外网口", "900 VIP/组自动分桶"},
 		Metrics: []sdk.HeroMetric{
 			{
-				Label: "活跃 NAT 实例数",
-				Value: fmt.Sprintf("%d 台", len(states)),
-				Sub:   fmt.Sprintf("已配置白名单共 %d 条", totalWhitelist),
+				Label: "已分配固定外网槽位",
+				Value: fmt.Sprintf("%d 个 (%d 激活)", totalSlots, totalMapped),
+				Sub:   fmt.Sprintf("纳管 %d 台实例 · 白名单 %d 条", len(states), totalWhitelist),
 				Tone:  "info",
 			},
 			{
-				Label: "已分配映射端口",
-				Value: fmt.Sprintf("%d 个", totalMappings),
-				Sub:   fmt.Sprintf("总池容量 %d", cfg.PortMax-cfg.PortMin+1),
+				Label: "端口池可用空间",
+				Value: fmt.Sprintf("%d 个总端口", cfg.PortMax-cfg.PortMin+1),
+				Sub:   fmt.Sprintf("区间 %d–%d", cfg.PortMin, cfg.PortMax),
 				Tone:  "success",
 			},
 			{
@@ -268,7 +277,7 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 			{
 				Label: "内置双档配额模式",
 				Value: "5/3 & 10/5",
-				Sub:   fmt.Sprintf("默认未匹配：%d端口/%dIP", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota),
+				Sub:   fmt.Sprintf("默认未匹配：%d固定口/%dIP", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota),
 				Tone:  "success",
 			},
 		},
@@ -318,9 +327,9 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 					},
 					{
 						ID:     "ledger",
-						Label:  "全网映射与对账",
+						Label:  "全网槽位与对账",
 						Icon:   "List",
-						Badge:  strconv.Itoa(totalMappings),
+						Badge:  strconv.Itoa(totalSlots),
 						Blocks: buildAdminLedgerTab(cfg, states, searchQuery),
 					},
 					{
@@ -345,7 +354,7 @@ func buildAdminOverviewTab(cfg *Settings, health *FortiHealthSnapshot) []sdk.Blo
 			Type:  "callout",
 			Tone:  "warning",
 			Title: "三步极速完成管理员上线配置",
-			Text:  "1. 打开「插件管理 → 飞塔 NAT 端口映射 → 设置」填入飞塔 HTTPS 地址（如 https://123.129.211.232）与 REST API Token。\n2. 若飞塔使用自签名证书，运行仓库 scripts/setup-fortigate-tls 脚本生成带 IP SAN 的证书并把 CA PEM 贴入「飞塔 CA 根证书」。\n3. 在设置里勾选「基础套餐 (5端口/3白名单)」与「高阶套餐 (10端口/5白名单)」，或直接切到本页第二个标签页一键设置！",
+			Text:  "1. 打开「插件管理 → 飞塔 NAT 端口映射 → 设置」填入飞塔 HTTPS 地址与 REST API Token。\n2. 若飞塔使用自签名证书，运行仓库 scripts/setup-fortigate-tls 生成带 IP SAN 的证书并把 CA PEM 贴入「飞塔 CA 根证书」。\n3. 在设置或本页「套餐档位分配」勾选「基础(5固定端口/3白名单)」与「高阶(10固定端口/5白名单)」。开通服务或打开面板时将自动分配不可由客户改动的固定外网端口。",
 		})
 	} else if health != nil && !health.OK {
 		blocks = append(blocks, sdk.Block{
@@ -359,7 +368,7 @@ func buildAdminOverviewTab(cfg *Settings, health *FortiHealthSnapshot) []sdk.Blo
 	hItems := []sdk.KV{
 		{Label: "飞塔 API 地址", Value: emptyFallback(cfg.FortigateURL, "未填写"), Mono: true},
 		{Label: "VDOM / 外网接口", Value: cfg.FortigateVDOM + " / " + cfg.ExtInterface},
-		{Label: "默认公网入口 IP", Value: cfg.NATPublicIP, Mono: true},
+		{Label: "随机外部端口池", Value: fmt.Sprintf("%d–%d（外部端口仅管理员可改）", cfg.PortMin, cfg.PortMax), Mono: true},
 		{Label: "入站放行策略 ID", Value: strconv.Itoa(cfg.InboundPolicyID)},
 		{Label: "无白名单安全锁闭", Value: boolText(cfg.RequireWhitelistBeforeOpen, "已启用 (192.0.2.1)", "未启用（请谨慎）"), Tone: boolTone(cfg.RequireWhitelistBeforeOpen)},
 	}
@@ -367,7 +376,7 @@ func buildAdminOverviewTab(cfg *Settings, health *FortiHealthSnapshot) []sdk.Blo
 		hItems = append(hItems,
 			sdk.KV{Label: "飞塔设备名 / 版本", Value: emptyFallback(health.Hostname+" "+health.Version, "未知")},
 			sdk.KV{Label: "托管 NAT VIP / 全部 VIP", Value: fmt.Sprintf("%d / %d 条", health.ManagedVIPs, health.TotalVIPs)},
-			sdk.KV{Label: "VIPGrp 分桶容量", Value: emptyFallback(strings.Join(health.BucketSummaries, "；"), "将在首条映射创建时自动初始化")},
+			sdk.KV{Label: "VIPGrp 分桶容量", Value: emptyFallback(strings.Join(health.BucketSummaries, "；"), "将在首条映射开启时自动初始化")},
 			sdk.KV{Label: "最近探活时间", Value: health.CheckedAt},
 		)
 	}
@@ -406,7 +415,7 @@ func buildAdminOverviewTab(cfg *Settings, health *FortiHealthSnapshot) []sdk.Blo
 			Type:  "callout",
 			Tone:  "info",
 			Title: "暂无 NAT 变更记录",
-			Text:  "客户开通端口映射、调整白名单或系统自动销户回收时，所有操作明细会实时记录于此。",
+			Text:  "系统自动分配固定端口、客户绑定内网端口、管理员改外网口或销户回收时，明细会实时记录于此。",
 		})
 	}
 	return blocks
@@ -417,8 +426,8 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 	blocks = append(blocks, sdk.Block{
 		Type:  "callout",
 		Tone:  "info",
-		Title: "双档套餐配额一键绑定（支持自定义任意档位）",
-		Text:  fmt.Sprintf("支持直接在插件设置里勾选「基础(5/3)」和「高阶(10/5)」，也可以在下方直接点选任意套餐行一键设置或自定义端口数/白名单上限/指定入口 IP。未单独配置的套餐按默认配额（%d端口 / %d白名单）处理。", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota),
+		Title: "关联套餐配额 · 自动随机锁定固定外部端口",
+		Text:  fmt.Sprintf("为套餐勾选/设置配额后，该套餐下每台虚拟机在交付或打开面板时会自动从 %d–%d 随机锁定固定数量的公网端口（例如 5 个或 10 个）；客户只能改内网映射端口，外网端口仅限管理员在服务器详情页修改。未单独配置的套餐按默认配额（%d 固定端口 / %d 白名单）处理。", cfg.PortMin, cfg.PortMax, cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota),
 	})
 
 	plans, err := host.Plans()
@@ -436,7 +445,7 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 			Type:  "callout",
 			Tone:  "warning",
 			Title: "当前系统中暂无可用套餐",
-			Text:  "请先在财务后台创建虚拟机套餐，再来此处一键绑定 5 端口/3 白名单 或 10 端口/5 白名单。",
+			Text:  "请先在财务后台创建虚拟机套餐，再来此处一键绑定 5 固定端口/3 白名单 或 10 固定端口/5 白名单。",
 		})
 		return blocks
 	}
@@ -449,7 +458,7 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 
 	rows := make([]sdk.Row, 0, len(plans))
 	for _, p := range plans {
-		effLabel := fmt.Sprintf("默认 (%d端口 / %d白名单)", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota)
+		effLabel := fmt.Sprintf("默认 (%d固定端口 / %d白名单)", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota)
 		effSource := "全局默认"
 		effTone := "neutral"
 		if cfg.DefaultPortQuota == 0 {
@@ -468,7 +477,7 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 				effLabel = "已明确禁用"
 				effTone = "danger"
 			} else {
-				effLabel = emptyFallback(r.Label, fmt.Sprintf("%d 端口 / %d 白名单", r.PortQuota, r.WhitelistQuota))
+				effLabel = emptyFallback(r.Label, fmt.Sprintf("%d 固定端口 / %d 白名单", r.PortQuota, r.WhitelistQuota))
 				effTone = "success"
 			}
 			if r.PublicIP != "" {
@@ -476,12 +485,12 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 			}
 		} else if cfg.ProPlans[p.ID] {
 			curPorts, curWL = 10, 5
-			effLabel = "高阶 10端口 / 5白名单"
+			effLabel = "高阶 10固定端口 / 5白名单"
 			effSource = "插件勾选 (Pro)"
 			effTone = "success"
 		} else if cfg.StandardPlans[p.ID] {
 			curPorts, curWL = 5, 3
-			effLabel = "基础 5端口 / 3白名单"
+			effLabel = "基础 5固定端口 / 3白名单"
 			effSource = "插件勾选 (Standard)"
 			effTone = "info"
 		}
@@ -497,7 +506,7 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 					"plan_name": p.Name,
 					"ports":     "5",
 					"wl":        "3",
-					"label":     "基础套餐 (5端口 / 3白名单)",
+					"label":     "基础套餐 (5固定端口 / 3白名单)",
 				},
 			},
 			{
@@ -509,7 +518,7 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 					"plan_name": p.Name,
 					"ports":     "10",
 					"wl":        "5",
-					"label":     "高阶套餐 (10端口 / 5白名单)",
+					"label":     "高阶套餐 (10固定端口 / 5白名单)",
 				},
 			},
 			{
@@ -522,10 +531,10 @@ func buildAdminPlansTab(cfg *Settings, tiers map[string]PlanTierRule, pools []Pu
 					Description: "端口数填 0 可禁止该套餐客户使用 NAT 端口映射功能。",
 					SubmitLabel: "保存规则",
 					Fields: []sdk.FormField{
-						{Key: "ports", Label: "NAT 映射端口上限", Type: "number", Value: strconv.Itoa(curPorts), Required: true},
+						{Key: "ports", Label: "固定分配外网端口数", Type: "number", Value: strconv.Itoa(curPorts), Required: true},
 						{Key: "wl", Label: "源 IP 白名单上限", Type: "number", Value: strconv.Itoa(curWL), Required: true},
 						{Key: "public_ip", Label: "绑定公网入口 IP", Type: "select", Value: "", Options: poolOpts},
-						{Key: "label", Label: "客户面板展示档位名称", Type: "text", Placeholder: "例如 旗舰独享档 (20端口 / 8白名单)"},
+						{Key: "label", Label: "客户面板展示档位名称", Type: "text", Placeholder: "例如 旗舰独享档 (20固定端口 / 8白名单)"},
 					},
 				},
 			},
@@ -570,7 +579,7 @@ func buildAdminLedgerTab(cfg *Settings, states []*ServiceNATState, searchQuery s
 				Label:       "筛选",
 				Type:        "text",
 				Value:       searchQuery,
-				Placeholder: "搜索主机名、客户邮箱、内网 IP 或公网端口号…",
+				Placeholder: "搜索主机名、客户邮箱、内网 IP 或任意固定公网端口号…",
 			},
 		},
 		Submit: &sdk.Button{
@@ -586,12 +595,16 @@ func buildAdminLedgerTab(cfg *Settings, states []*ServiceNATState, searchQuery s
 		if q != "" && !matchesServiceQuery(st, q) {
 			continue
 		}
-		var mappingSummary []string
-		for _, m := range st.Mappings {
-			mappingSummary = append(mappingSummary, fmt.Sprintf("%s:%d→%d", ProtocolLabel(m.Protocol), m.ExtPort, m.IntPort))
+		var slotSummary []string
+		for _, s := range st.Slots {
+			if s.Mapped {
+				slotSummary = append(slotSummary, fmt.Sprintf("%s:%d→%d", ProtocolLabel(s.Protocol), s.ExtPort, s.IntPort))
+			} else {
+				slotSummary = append(slotSummary, fmt.Sprintf("%d(空闲)", s.ExtPort))
+			}
 		}
-		if len(mappingSummary) == 0 {
-			mappingSummary = []string{"无端口映射"}
+		if len(slotSummary) == 0 {
+			slotSummary = []string{"暂无槽位"}
 		}
 		statusLabel, statusTone := "正常同步", "success"
 		if st.Suspended {
@@ -609,12 +622,12 @@ func buildAdminLedgerTab(cfg *Settings, states []*ServiceNATState, searchQuery s
 			Cells: []sdk.Cell{
 				{
 					Text: emptyFallback(st.Hostname, st.ServiceID),
-					Sub:  st.UserEmail,
+					Sub:  st.UserEmail + " · 点此进入单机改外口",
 					Link: "/admin/services?open=" + st.ServiceID,
 				},
 				{Text: emptyFallback(st.InternalIP, "未记录"), Mono: true},
-				{Text: fmt.Sprintf("%d 端口 / %d 白名单", len(st.Mappings), len(st.Whitelist)), Sub: wlSub},
-				{Text: strings.Join(mappingSummary, "  "), Mono: true},
+				{Text: fmt.Sprintf("%d/%d 已映射 · %d IP", st.MappedCount(), len(st.Slots), len(st.Whitelist)), Sub: wlSub},
+				{Text: strings.Join(slotSummary, "  "), Mono: true},
 				{Text: statusLabel, Tone: statusTone},
 			},
 			Buttons: []sdk.Button{
@@ -637,12 +650,11 @@ func buildAdminLedgerTab(cfg *Settings, states []*ServiceNATState, searchQuery s
 
 	blocks = append(blocks, sdk.Block{
 		Type:    "table",
-		Title:   fmt.Sprintf("已纳管实例台账（匹配 %d 台）", len(rows)),
-		Columns: []string{"服务器 / 客户", "内网 IP", "配额使用", "端口明细", "状态"},
+		Title:   fmt.Sprintf("已纳管实例固定端口台账（匹配 %d 台 · 点击实例名可修改其外部端口）", len(rows)),
+		Columns: []string{"服务器 / 客户", "内网 IP", "槽位 / 白名单", "固定外网端口详情", "状态"},
 		Rows:    rows,
 	})
 
-	// Latest drift / reconcile report
 	if rep := loadReconcileReport(); rep != nil {
 		repTone := "success"
 		if len(rep.OrphanVIPs) > 0 || len(rep.MissingVIPs) > 0 {
@@ -677,7 +689,7 @@ func buildAdminLedgerTab(cfg *Settings, states []*ServiceNATState, searchQuery s
 			}
 			blocks = append(blocks, sdk.Block{
 				Type:    "table",
-				Title:   "飞塔孤儿 VIP（飞塔存在但 KV 台账已无此映射）",
+				Title:   "飞塔孤儿 VIP（飞塔存在但 KV 台账已无此激活映射）",
 				Columns: []string{"VIP 对象名", "协议", "公网入口", "内网目标"},
 				Rows:    orows,
 			})
@@ -703,7 +715,7 @@ func buildAdminLedgerTab(cfg *Settings, states []*ServiceNATState, searchQuery s
 			}
 			blocks = append(blocks, sdk.Block{
 				Type:    "table",
-				Title:   "台账缺失 VIP（KV 有记录但飞塔缺少对象）",
+				Title:   "台账缺失 VIP（KV 有已启用映射但飞塔缺少对象）",
 				Columns: []string{"服务器", "期望 VIP 名", "映射"},
 				Rows:    mrows,
 			})
@@ -769,7 +781,7 @@ func buildAdminPoolsTab(cfg *Settings, pools []PublicIPPool) []sdk.Block {
 				Label:   "移除",
 				Action:  "pool_delete",
 				Style:   "danger",
-				Confirm: "确认移除备用入口 " + p.IP + "？仅无已分配端口时允许移除。",
+				Confirm: "确认移除备用入口 " + p.IP + "？仅无已分配固定端口槽位时允许移除。",
 				Values:  map[string]string{"ip": p.IP},
 			})
 		}
@@ -801,10 +813,10 @@ func matchesServiceQuery(st *ServiceNATState, q string) bool {
 		strings.Contains(strings.ToLower(st.ServiceID), q) {
 		return true
 	}
-	for _, m := range st.Mappings {
-		if strings.Contains(strconv.Itoa(m.ExtPort), q) ||
-			strings.Contains(strconv.Itoa(m.IntPort), q) ||
-			strings.Contains(strings.ToLower(m.Remark), q) {
+	for _, s := range st.Slots {
+		if strings.Contains(strconv.Itoa(s.ExtPort), q) ||
+			(s.Mapped && strings.Contains(strconv.Itoa(s.IntPort), q)) ||
+			strings.Contains(strings.ToLower(s.Remark), q) {
 			return true
 		}
 	}

@@ -441,15 +441,16 @@ func (c *FortiClient) RemoveVIPFromGroup(grpName, extIP, extIntf string, policyI
 	}
 	if others == 0 {
 		// Primary bucket still referenced by inbound policy: add disabled RFC5737 blackhole placeholder first.
+		// Port 1 stays outside the 10000-65535 customer NAT pool so it never collides with 65535.
 		phName := PlaceholderVIPName(extIP)
 		_ = c.CreateVIP(
 			phName,
 			extIP,
 			extIntf,
 			"tcp",
-			65535,
+			1,
 			blackholeWhitelistIP,
-			65535,
+			1,
 			[]map[string]string{{"range": blackholeWhitelistIP}},
 			"disable",
 			"Placeholder keeping vipgrp non-empty",

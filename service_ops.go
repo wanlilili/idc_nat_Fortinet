@@ -79,313 +79,12 @@ func (st *ServiceNATState) StatusSuspendedHint(svc *sdk.Service) bool {
 	return svc != nil && strings.EqualFold(svc.Status, "suspended")
 }
 
-// CreateMapping allocates one public NAT port mapping on FortiGate and persists KV atomically.
-func CreateMapping(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff bool, input map[string]string) (*PortMappingRecord, error) {
-	if svc == nil {
-		return nil, errors.New("未找到服务器信息")
-	}
-	if !actorIsStaff && !strings.EqualFold(svc.Status, "active") {
-		return nil, fmt.Errorf("当前服务器状态为 %s，仅运行中(active)服务支持新建端口映射", svc.Status)
-	}
-	fc, err := newFortiClient(cfg)
-	if err != nil {
-		return nil, err
-	}
-	intIP, err := SelectInternalIPv4(svc, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	proto, err := ValidateProtocol(TrimInput(input, "protocol"))
-	if err != nil {
-		return nil, err
-	}
-	intPort, err := strconv.Atoi(TrimInput(input, "int_port"))
-	if err != nil || intPort < 1 || intPort > 65535 {
-		return nil, errors.New("内网目标端口必须是 1–65535 的整数")
-	}
-	remark := SanitizeRemark(TrimInput(input, "remark"))
-
-	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	state, _, err := loadServiceState(svc.ID)
-	if err != nil {
-		return nil, err
-	}
-	eq := ResolveQuota(cfg, svc, tiers, state.Override, pools)
-	if !eq.Enabled {
-		return nil, errors.New(eq.DisabledReason)
-	}
-	if len(state.Mappings) >= eq.PortQuota {
-		return nil, fmt.Errorf("已达到当前配额上限（%d / %d 个 NAT 端口）", len(state.Mappings), eq.PortQuota)
-	}
-
-	portMode := strings.ToLower(TrimInput(input, "port_mode"))
-	extPortStr := TrimInput(input, "ext_port")
-	customWanted := portMode == "custom" || (portMode == "" && extPortStr != "")
-	var customPort int
-	if customWanted {
-		if !actorIsStaff && !cfg.AllowCustomExtPort {
-			return nil, errors.New("当前系统仅允许自动分配公网端口，不支持自定义端口")
-		}
-		p, err := strconv.Atoi(extPortStr)
-		if err != nil || p < cfg.PortMin || p > cfg.PortMax {
-			return nil, fmt.Errorf("指定的公网端口必须位于允许区间 %d–%d 内", cfg.PortMin, cfg.PortMax)
-		}
-		if cfg.ReservedPorts[p] {
-			return nil, fmt.Errorf("公网端口 %d 属于系统保留端口，禁止分配", p)
-		}
-		customPort = p
-	}
-
-	var created *PortMappingRecord
-	err = withPoolLock(eq.PublicIP, func() error {
-		// Reload latest service state inside lock.
-		st, _, err := loadServiceState(svc.ID)
-		if err != nil {
-			return err
-		}
-		if len(st.Mappings) >= eq.PortQuota {
-			return fmt.Errorf("已达到当前配额上限（%d / %d 个 NAT 端口）", len(st.Mappings), eq.PortQuota)
-		}
-		used, err := loadUsedPorts(eq.PublicIP)
-		if err != nil {
-			return fmt.Errorf("读取已用端口池失败: %w", err)
-		}
-		bucket, _, err := fc.ChooseTargetBucket(eq.VIPGrpPrefix, maxVIPsPerBucket)
-		if err != nil {
-			return err
-		}
-
-		srcFilter := BuildSrcFilter(st.Whitelist, cfg.RequireWhitelistBeforeOpen)
-		vipStatus := "enable"
-		if st.Suspended || st.StatusSuspendedHint(svc) {
-			vipStatus = "disable"
-		}
-		comment := fmt.Sprintf("idc:%s vm:%d %s", svc.ID, svc.VMID, remark)
-		if len([]rune(comment)) > 200 {
-			comment = string([]rune(comment)[:200])
-		}
-
-		skipPorts := map[int]bool{}
-		maxAttempts := 1
-		if !customWanted {
-			maxAttempts = 8
-		}
-		var lastErr error
-		for attempt := 0; attempt < maxAttempts; attempt++ {
-			extPort := customPort
-			if !customWanted {
-				extPort, err = pickFreeExtPort(cfg, used, skipPorts)
-				if err != nil {
-					return err
-				}
-			} else if used[extPort] {
-				return fmt.Errorf("公网端口 %s:%d 已被占用，请更换其他端口", eq.PublicIP, extPort)
-			}
-
-			protos := protocolVIPList(proto)
-			createdVIPs := make([]string, 0, len(protos))
-			boundVIPs := make([]string, 0, len(protos))
-			rollback := func() {
-				for _, vn := range boundVIPs {
-					_ = fc.RemoveVIPFromGroup(bucket, eq.PublicIP, eq.ExtInterface, eq.PolicyID, eq.VIPGrpPrefix, vn)
-				}
-				for _, vn := range createdVIPs {
-					_ = fc.DeleteVIP(vn)
-				}
-			}
-
-			conflictDetected := false
-			for _, pr := range protos {
-				vName := VIPName(svc.ID, extPort, pr)
-				if cErr := fc.CreateVIP(vName, eq.PublicIP, eq.ExtInterface, pr, extPort, intIP, intPort, srcFilter, vipStatus, comment); cErr != nil {
-					lastErr = cErr
-					if errors.Is(cErr, errConflict) && !customWanted {
-						skipPorts[extPort] = true
-						conflictDetected = true
-					}
-					rollback()
-					createdVIPs = nil
-					break
-				}
-				createdVIPs = append(createdVIPs, vName)
-				if bErr := fc.AddVIPToGroup(bucket, eq.ExtInterface, eq.PolicyID, vName); bErr != nil {
-					lastErr = bErr
-					rollback()
-					createdVIPs = nil
-					break
-				}
-				boundVIPs = append(boundVIPs, vName)
-			}
-
-			if len(createdVIPs) != len(protos) {
-				if conflictDetected {
-					continue
-				}
-				return lastErr
-			}
-
-			now := nowUTC().Format("2006-01-02 15:04:05 UTC")
-			rec := PortMappingRecord{
-				ID:        randomID("m"),
-				Protocol:  proto,
-				ExtIP:     eq.PublicIP,
-				ExtPort:   extPort,
-				IntIP:     intIP,
-				IntPort:   intPort,
-				VIPNames:  createdVIPs,
-				VIPGroup:  bucket,
-				Remark:    remark,
-				CreatedAt: now,
-			}
-			lease := PortLeaseRecord{
-				ServiceID: svc.ID,
-				Hostname:  svc.Hostname,
-				MappingID: rec.ID,
-				Protocol:  proto,
-				ExtIP:     eq.PublicIP,
-				ExtPort:   extPort,
-				IntIP:     intIP,
-				IntPort:   intPort,
-				VIPNames:  createdVIPs,
-				VIPGroup:  bucket,
-				CreatedAt: now,
-			}
-			if err := savePortLease(&lease); err != nil {
-				rollback()
-				return fmt.Errorf("写入端口租约失败: %w", err)
-			}
-			ensureStateFromService(st, svc, cfg, eq)
-			st.Mappings = append(st.Mappings, rec)
-			st.LastSyncAt = now
-			st.LastSyncOK = true
-			st.SyncError = ""
-			if err := saveServiceState(st); err != nil {
-				_ = host.KVDelete(portKVKey(eq.PublicIP, extPort))
-				rollback()
-				return fmt.Errorf("保存映射状态失败: %w", err)
-			}
-			created = &rec
-			return nil
-		}
-		if lastErr != nil {
-			return lastErr
-		}
-		return errors.New("自动分配端口多次冲突，请稍后重试")
-	})
-	if err != nil {
-		return nil, err
-	}
-	detail := fmt.Sprintf("%s %s:%d -> %s:%d (%s)", ProtocolLabel(created.Protocol), created.ExtIP, created.ExtPort, created.IntIP, created.IntPort, created.Remark)
-	host.Audit("nat.mapping.create", "service", svc.ID, detail, "ok")
-	appendAuditLog(actorLabel, svc.ID, svc.Hostname, "新建映射", detail, "success")
-	return created, nil
-}
-
-// UpdateMapping edits internal port and/or remark on an existing NAT mapping.
-func UpdateMapping(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff bool, input map[string]string) (*PortMappingRecord, error) {
-	if svc == nil {
-		return nil, errors.New("未找到服务器信息")
-	}
-	if !actorIsStaff && !strings.EqualFold(svc.Status, "active") {
-		return nil, fmt.Errorf("当前服务器状态为 %s，禁止修改映射", svc.Status)
-	}
-	fc, err := newFortiClient(cfg)
-	if err != nil {
-		return nil, err
-	}
-	mappingID := TrimInput(input, "mapping_id")
-	if mappingID == "" {
-		return nil, errors.New("缺少映射 ID")
-	}
-	intPort, err := strconv.Atoi(TrimInput(input, "int_port"))
-	if err != nil || intPort < 1 || intPort > 65535 {
-		return nil, errors.New("内网目标端口必须是 1–65535 的整数")
-	}
-	remark := SanitizeRemark(TrimInput(input, "remark"))
-
-	st, found, err := loadServiceState(svc.ID)
-	if err != nil || !found {
-		return nil, errors.New("未找到该服务的端口映射记录")
-	}
-	idx := -1
-	for i := range st.Mappings {
-		if st.Mappings[i].ID == mappingID {
-			idx = i
-			break
-		}
-	}
-	if idx < 0 {
-		return nil, errors.New("指定的端口映射不存在")
-	}
-	m := &st.Mappings[idx]
-	comment := fmt.Sprintf("idc:%s vm:%d %s", svc.ID, svc.VMID, remark)
-	if len([]rune(comment)) > 200 {
-		comment = string([]rune(comment)[:200])
-	}
-	for _, vipName := range m.VIPNames {
-		if uErr := fc.UpdateVIP(vipName, map[string]any{
-			"mappedport": strconv.Itoa(intPort),
-			"comment":    comment,
-		}); uErr != nil {
-			return nil, fmt.Errorf("同步飞塔 VIP %s 失败: %w", vipName, uErr)
-		}
-	}
-	m.IntPort = intPort
-	m.Remark = remark
-	now := nowUTC().Format("2006-01-02 15:04:05 UTC")
-	st.LastSyncAt = now
-	st.LastSyncOK = true
-	st.SyncError = ""
-	if err := saveServiceState(st); err != nil {
-		return nil, err
-	}
-	if lease, ok, _ := loadPortLease(m.ExtIP, m.ExtPort); ok && lease != nil {
-		lease.IntPort = intPort
-		_ = savePortLease(lease)
-	}
-	detail := fmt.Sprintf("修改 %s:%d -> %s:%d (%s)", m.ExtIP, m.ExtPort, m.IntIP, m.IntPort, m.Remark)
-	host.Audit("nat.mapping.update", "service", svc.ID, detail, "ok")
-	appendAuditLog(actorLabel, svc.ID, svc.Hostname, "修改映射", detail, "info")
-	cp := *m
-	return &cp, nil
-}
-
-// DeleteMapping removes a mapping's VIPs from FortiGate in strict vipgrp-first order and releases port lease.
-func DeleteMapping(cfg *Settings, svcID, hostname, actorLabel, mappingID string) (*PortMappingRecord, error) {
-	if mappingID == "" {
-		return nil, errors.New("缺少映射 ID")
-	}
-	fc, err := newFortiClient(cfg)
-	if err != nil {
-		return nil, err
-	}
-	st, found, err := loadServiceState(svcID)
-	if err != nil || !found {
-		return nil, errors.New("未找到该服务的 NAT 映射")
-	}
-	var target *PortMappingRecord
-	var kept []PortMappingRecord
-	for i := range st.Mappings {
-		if st.Mappings[i].ID == mappingID {
-			cp := st.Mappings[i]
-			target = &cp
-		} else {
-			kept = append(kept, st.Mappings[i])
-		}
-	}
-	if target == nil {
-		return nil, errors.New("指定的端口映射不存在")
-	}
-
-	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	extIntf := cfg.ExtInterface
-	prefix := cfg.VIPGrpPrefix
-	policyID := cfg.InboundPolicyID
+func poolMetaForIP(pools []PublicIPPool, cfg *Settings, extIP string) (extIntf, prefix string, policyID int) {
+	extIntf = cfg.ExtInterface
+	prefix = cfg.VIPGrpPrefix
+	policyID = cfg.InboundPolicyID
 	for _, p := range pools {
-		if p.IP == target.ExtIP {
+		if p.IP == extIP && p.Enabled {
 			if p.ExtInterface != "" {
 				extIntf = p.ExtInterface
 			}
@@ -398,15 +97,843 @@ func DeleteMapping(cfg *Settings, svcID, hostname, actorLabel, mappingID string)
 			break
 		}
 	}
-	_ = tiers
+	return extIntf, prefix, policyID
+}
 
-	err = withPoolLock(target.ExtIP, func() error {
-		for _, vn := range target.VIPNames {
-			if err := fc.RemoveVIPFromGroup(target.VIPGroup, target.ExtIP, extIntf, policyID, prefix, vn); err != nil {
+// collectFortiUsedPorts best-effort fetches live VIPs on FortiGate for extIP so random
+// allocation avoids any manually pre-existing VIPs outside plugin KV.
+func collectFortiUsedPorts(cfg *Settings, extIP string) map[int]bool {
+	out := map[int]bool{}
+	fc, err := newFortiClient(cfg)
+	if err != nil {
+		return out
+	}
+	vips, err := fc.ListVIPs()
+	if err != nil {
+		return out
+	}
+	for _, v := range vips {
+		if v.ExtIP != extIP {
+			continue
+		}
+		if p, err := strconv.Atoi(strings.TrimSpace(v.ExtPort)); err == nil && p > 0 {
+			out[p] = true
+		}
+	}
+	return out
+}
+
+// EnsureServiceSlots automatically allocates distinct random external ports from
+// [cfg.PortMin, cfg.PortMax] up to eq.PortQuota and locks them to this VM in KV.
+// Existing fixed external ports are NEVER altered or removed by quota reductions.
+func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int, error) {
+	if svc == nil {
+		return 0, errors.New("缺少服务信息")
+	}
+	st0, found0, err := loadServiceState(svc.ID)
+	if err != nil {
+		return 0, err
+	}
+	tiers := loadPlanTiers()
+	pools := loadIPPools(cfg)
+	eq := ResolveQuota(cfg, svc, tiers, st0.Override, pools)
+	if !eq.Enabled || eq.PortQuota <= 0 {
+		return 0, nil
+	}
+	if len(st0.Slots) >= eq.PortQuota {
+		// Refresh cached hostname/plan metadata if changed.
+		if found0 && (st0.Hostname != svc.Hostname || st0.PlanID != svc.PlanID) {
+			ensureStateFromService(st0, svc, cfg, eq)
+			_ = saveServiceState(st0)
+		}
+		return 0, nil
+	}
+
+	var addedPorts []int
+	err = withPoolLock(eq.PublicIP, func() error {
+		st, _, err := loadServiceState(svc.ID)
+		if err != nil {
+			return err
+		}
+		eqNow := ResolveQuota(cfg, svc, loadPlanTiers(), st.Override, loadIPPools(cfg))
+		if !eqNow.Enabled || len(st.Slots) >= eqNow.PortQuota {
+			return nil
+		}
+		used, err := loadUsedPorts(eqNow.PublicIP)
+		if err != nil {
+			return fmt.Errorf("读取已用端口池失败: %w", err)
+		}
+		for p := range collectFortiUsedPorts(cfg, eqNow.PublicIP) {
+			used[p] = true
+		}
+		for _, s := range st.Slots {
+			if s.ExtIP == eqNow.PublicIP {
+				used[s.ExtPort] = true
+			}
+		}
+
+		need := eqNow.PortQuota - len(st.Slots)
+		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
+		var writtenKeys []string
+		for i := 0; i < need; i++ {
+			extPort, err := pickFreeExtPort(cfg, used, nil)
+			if err != nil {
+				for _, k := range writtenKeys {
+					_ = host.KVDelete(k)
+				}
+				return err
+			}
+			used[extPort] = true
+			slot := PortSlot{
+				ID:          randomID("s"),
+				ExtIP:       eqNow.PublicIP,
+				ExtPort:     extPort,
+				Mapped:      false,
+				AllocatedAt: now,
+			}
+			lease := PortLeaseRecord{
+				ServiceID: svc.ID,
+				Hostname:  svc.Hostname,
+				SlotID:    slot.ID,
+				Mapped:    false,
+				ExtIP:     eqNow.PublicIP,
+				ExtPort:   extPort,
+				CreatedAt: now,
+			}
+			if err := savePortLease(&lease); err != nil {
+				for _, k := range writtenKeys {
+					_ = host.KVDelete(k)
+				}
+				return fmt.Errorf("保存固定端口租约失败: %w", err)
+			}
+			writtenKeys = append(writtenKeys, portKVKey(eqNow.PublicIP, extPort))
+			st.Slots = append(st.Slots, slot)
+			addedPorts = append(addedPorts, extPort)
+		}
+		ensureStateFromService(st, svc, cfg, eqNow)
+		if err := saveServiceState(st); err != nil {
+			for _, k := range writtenKeys {
+				_ = host.KVDelete(k)
+			}
+			return fmt.Errorf("保存实例端口槽位失败: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if len(addedPorts) > 0 {
+		sort.Ints(addedPorts)
+		portsText := joinInts(addedPorts)
+		detail := fmt.Sprintf("自动随机分配 %d 个固定外部端口 (%s): %s", len(addedPorts), eq.PublicIP, portsText)
+		host.Audit("nat.slots.allocate", "service", svc.ID, detail, "ok")
+		appendAuditLog(actorLabel, svc.ID, svc.Hostname, "分配固定端口", detail, "info")
+	}
+	return len(addedPorts), nil
+}
+
+// BindSlot configures or updates the internal mapping target (protocol, int_port, remark)
+// on an existing fixed external port slot. External IP & external port are NEVER mutated here.
+func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff bool, input map[string]string) (*PortSlot, error) {
+	if svc == nil {
+		return nil, errors.New("未找到服务器信息")
+	}
+	if !actorIsStaff && !strings.EqualFold(svc.Status, "active") {
+		return nil, fmt.Errorf("当前服务器状态为 %s，仅运行中(active)服务支持修改内部端口映射", svc.Status)
+	}
+	// Defense in depth: reject explicit non-staff attempt to tamper with ext_port if submitted.
+	if !actorIsStaff && TrimInput(input, "ext_port") != "" {
+		return nil, errors.New("外部公网端口由系统固定分配，仅管理员可修改外部端口")
+	}
+	slotID := TrimInput(input, "slot_id")
+	if slotID == "" {
+		return nil, errors.New("缺少端口槽位 ID")
+	}
+	fc, err := newFortiClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	intIP, err := SelectInternalIPv4(svc, cfg)
+	if err != nil {
+		return nil, err
+	}
+	proto, err := ValidateProtocol(TrimInput(input, "protocol"))
+	if err != nil {
+		return nil, err
+	}
+	intPort, err := strconv.Atoi(TrimInput(input, "int_port"))
+	if err != nil || intPort < 1 || intPort > 65535 {
+		return nil, errors.New("内网目标端口必须是 1–65535 的整数")
+	}
+	remark := SanitizeRemark(TrimInput(input, "remark"))
+
+	var updated *PortSlot
+	var extIPForLock string
+	st0, found, err := loadServiceState(svc.ID)
+	if err != nil || !found {
+		return nil, errors.New("未找到该服务器的固定端口记录")
+	}
+	for _, s := range st0.Slots {
+		if s.ID == slotID {
+			extIPForLock = s.ExtIP
+			break
+		}
+	}
+	if extIPForLock == "" {
+		return nil, errors.New("指定的固定端口槽位不存在")
+	}
+
+	pools := loadIPPools(cfg)
+	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, extIPForLock)
+
+	err = withPoolLock(extIPForLock, func() error {
+		st, found, err := loadServiceState(svc.ID)
+		if err != nil || !found {
+			return errors.New("未找到该服务器的固定端口记录")
+		}
+		idx := -1
+		for i := range st.Slots {
+			if st.Slots[i].ID == slotID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return errors.New("指定的固定端口槽位不存在")
+		}
+		slot := st.Slots[idx]
+		eq := ResolveQuota(cfg, svc, loadPlanTiers(), st.Override, pools)
+		if !eq.Enabled {
+			return errors.New(eq.DisabledReason)
+		}
+
+		srcFilter := BuildSrcFilter(st.Whitelist, cfg.RequireWhitelistBeforeOpen)
+		vipStatus := "enable"
+		if st.Suspended || st.StatusSuspendedHint(svc) {
+			vipStatus = "disable"
+		}
+		comment := fmt.Sprintf("idc:%s vm:%d %s", svc.ID, svc.VMID, remark)
+		if len([]rune(comment)) > 200 {
+			comment = string([]rune(comment)[:200])
+		}
+
+		wantProtos := protocolVIPList(proto)
+		wantMap := map[string]bool{}
+		for _, pr := range wantProtos {
+			wantMap[pr] = true
+		}
+
+		bucket := slot.VIPGroup
+		if bucket == "" {
+			bucket, _, err = fc.ChooseTargetBucket(prefix, maxVIPsPerBucket)
+			if err != nil {
+				return err
+			}
+		}
+
+		existingVIPSet := map[string]bool{}
+		for _, vn := range slot.VIPNames {
+			existingVIPSet[vn] = true
+		}
+
+		var createdNow []string
+		var boundNow []string
+		rollbackNew := func() {
+			for _, vn := range boundNow {
+				_ = fc.RemoveVIPFromGroup(bucket, slot.ExtIP, extIntf, policyID, prefix, vn)
+			}
+			for _, vn := range createdNow {
+				_ = fc.DeleteVIP(vn)
+			}
+		}
+
+		finalVIPs := make([]string, 0, len(wantProtos))
+		for _, pr := range wantProtos {
+			vn := VIPName(svc.ID, slot.ExtPort, pr)
+			if slot.Mapped && existingVIPSet[vn] {
+				uErr := fc.UpdateVIP(vn, map[string]any{
+					"mappedip":   []map[string]string{{"range": intIP}},
+					"mappedport": strconv.Itoa(intPort),
+					"comment":    comment,
+					"src-filter": srcFilter,
+					"status":     vipStatus,
+				})
+				if errors.Is(uErr, errNotFound) {
+					uErr = fc.CreateVIP(vn, slot.ExtIP, extIntf, pr, slot.ExtPort, intIP, intPort, srcFilter, vipStatus, comment)
+					if uErr == nil {
+						createdNow = append(createdNow, vn)
+						uErr = fc.AddVIPToGroup(bucket, extIntf, policyID, vn)
+						if uErr == nil {
+							boundNow = append(boundNow, vn)
+						}
+					}
+				}
+				if uErr != nil {
+					rollbackNew()
+					return uErr
+				}
+			} else {
+				if cErr := fc.CreateVIP(vn, slot.ExtIP, extIntf, pr, slot.ExtPort, intIP, intPort, srcFilter, vipStatus, comment); cErr != nil {
+					rollbackNew()
+					return cErr
+				}
+				createdNow = append(createdNow, vn)
+				if bErr := fc.AddVIPToGroup(bucket, extIntf, policyID, vn); bErr != nil {
+					rollbackNew()
+					return bErr
+				}
+				boundNow = append(boundNow, vn)
+			}
+			finalVIPs = append(finalVIPs, vn)
+		}
+
+		// Clean up old protocol VIPs that are no longer part of wantProtos (e.g. tcp_udp -> tcp).
+		finalSet := map[string]bool{}
+		for _, vn := range finalVIPs {
+			finalSet[vn] = true
+		}
+		for _, oldVN := range slot.VIPNames {
+			if !finalSet[oldVN] {
+				if err := fc.RemoveVIPFromGroup(bucket, slot.ExtIP, extIntf, policyID, prefix, oldVN); err != nil {
+					return err
+				}
+				if err := fc.DeleteVIP(oldVN); err != nil {
+					return err
+				}
+			}
+		}
+
+		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
+		slot.Mapped = true
+		slot.Protocol = proto
+		slot.IntIP = intIP
+		slot.IntPort = intPort
+		slot.VIPNames = finalVIPs
+		slot.VIPGroup = bucket
+		slot.Remark = remark
+		slot.UpdatedAt = now
+		st.Slots[idx] = slot
+		ensureStateFromService(st, svc, cfg, eq)
+		st.LastSyncAt = now
+		st.LastSyncOK = true
+		st.SyncError = ""
+		if err := saveServiceState(st); err != nil {
+			return err
+		}
+		_ = savePortLease(&PortLeaseRecord{
+			ServiceID: svc.ID,
+			Hostname:  svc.Hostname,
+			SlotID:    slot.ID,
+			Mapped:    true,
+			Protocol:  proto,
+			ExtIP:     slot.ExtIP,
+			ExtPort:   slot.ExtPort,
+			IntIP:     intIP,
+			IntPort:   intPort,
+			VIPNames:  finalVIPs,
+			VIPGroup:  bucket,
+			CreatedAt: slot.AllocatedAt,
+		})
+		cp := slot
+		updated = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	detail := fmt.Sprintf("绑定 %s %s:%d → %s:%d (%s)", ProtocolLabel(updated.Protocol), updated.ExtIP, updated.ExtPort, updated.IntIP, updated.IntPort, updated.Remark)
+	host.Audit("nat.slot.bind", "service", svc.ID, detail, "ok")
+	appendAuditLog(actorLabel, svc.ID, svc.Hostname, "配置内网端口", detail, "success")
+	return updated, nil
+}
+
+// UnbindSlot disables NAT forwarding for a fixed slot by removing its FortiGate VIP(s)
+// while keeping the fixed external port reserved for this VM so the customer can re-bind later.
+func UnbindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff bool, slotID string) (*PortSlot, error) {
+	if svc == nil {
+		return nil, errors.New("未找到服务器信息")
+	}
+	if !actorIsStaff && !strings.EqualFold(svc.Status, "active") {
+		return nil, fmt.Errorf("当前服务器状态为 %s，仅运行中(active)服务支持停用转发", svc.Status)
+	}
+	if slotID == "" {
+		return nil, errors.New("缺少端口槽位 ID")
+	}
+	fc, err := newFortiClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	st0, found, err := loadServiceState(svc.ID)
+	if err != nil || !found {
+		return nil, errors.New("未找到该服务的端口槽位")
+	}
+	var targetExtIP string
+	for _, s := range st0.Slots {
+		if s.ID == slotID {
+			targetExtIP = s.ExtIP
+			break
+		}
+	}
+	if targetExtIP == "" {
+		return nil, errors.New("指定的端口槽位不存在")
+	}
+	pools := loadIPPools(cfg)
+	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, targetExtIP)
+
+	var cleared *PortSlot
+	err = withPoolLock(targetExtIP, func() error {
+		st, found, err := loadServiceState(svc.ID)
+		if err != nil || !found {
+			return errors.New("未找到该服务的端口槽位")
+		}
+		idx := -1
+		for i := range st.Slots {
+			if st.Slots[i].ID == slotID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return errors.New("指定的端口槽位不存在")
+		}
+		slot := st.Slots[idx]
+		if !slot.Mapped {
+			cp := slot
+			cleared = &cp
+			return nil
+		}
+		for _, vn := range slot.VIPNames {
+			if err := fc.RemoveVIPFromGroup(slot.VIPGroup, slot.ExtIP, extIntf, policyID, prefix, vn); err != nil {
 				return err
 			}
 			if err := fc.DeleteVIP(vn); err != nil {
 				return err
+			}
+		}
+		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
+		slot.Mapped = false
+		slot.Protocol = ""
+		slot.IntIP = ""
+		slot.IntPort = 0
+		slot.VIPNames = nil
+		slot.VIPGroup = ""
+		slot.Remark = ""
+		slot.UpdatedAt = now
+		st.Slots[idx] = slot
+		st.LastSyncAt = now
+		st.LastSyncOK = true
+		st.SyncError = ""
+		if err := saveServiceState(st); err != nil {
+			return err
+		}
+		_ = savePortLease(&PortLeaseRecord{
+			ServiceID: svc.ID,
+			Hostname:  svc.Hostname,
+			SlotID:    slot.ID,
+			Mapped:    false,
+			ExtIP:     slot.ExtIP,
+			ExtPort:   slot.ExtPort,
+			CreatedAt: slot.AllocatedAt,
+		})
+		cp := slot
+		cleared = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	detail := fmt.Sprintf("清空转发 %s:%d（固定外网端口已保留）", cleared.ExtIP, cleared.ExtPort)
+	host.Audit("nat.slot.unbind", "service", svc.ID, detail, "ok")
+	appendAuditLog(actorLabel, svc.ID, svc.Hostname, "清空槽位转发", detail, "warning")
+	return cleared, nil
+}
+
+// AdminChangeSlotExtPort allows STAFF ONLY to change a slot's external port (explicit or rerolled),
+// migrating live FortiGate VIPs seamlessly before deleting the old VIP and updating leases.
+func AdminChangeSlotExtPort(cfg *Settings, svc *sdk.Service, staffLabel, slotID string, newExtPort int, reroll bool) (*PortSlot, int, error) {
+	if svc == nil {
+		return nil, 0, errors.New("缺少服务信息")
+	}
+	if slotID == "" {
+		return nil, 0, errors.New("缺少端口槽位 ID")
+	}
+	st0, found, err := loadServiceState(svc.ID)
+	if err != nil || !found {
+		return nil, 0, errors.New("未找到该服务的端口槽位")
+	}
+	var targetExtIP string
+	for _, s := range st0.Slots {
+		if s.ID == slotID {
+			targetExtIP = s.ExtIP
+			break
+		}
+	}
+	if targetExtIP == "" {
+		return nil, 0, errors.New("指定的端口槽位不存在")
+	}
+	if !reroll {
+		if newExtPort < 1 || newExtPort > 65535 {
+			return nil, 0, errors.New("外部公网端口必须是 1–65535 的整数")
+		}
+		if cfg.ReservedPorts[newExtPort] {
+			return nil, 0, fmt.Errorf("公网端口 %d 属于系统保留端口，禁止分配", newExtPort)
+		}
+	}
+
+	var fc *FortiClient
+	if cfg.ReadyForAPI() == nil {
+		fc, _ = newFortiClient(cfg)
+	}
+	pools := loadIPPools(cfg)
+	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, targetExtIP)
+
+	var oldPort int
+	var updated *PortSlot
+	err = withPoolLock(targetExtIP, func() error {
+		st, found, err := loadServiceState(svc.ID)
+		if err != nil || !found {
+			return errors.New("未找到该服务的端口槽位")
+		}
+		idx := -1
+		for i := range st.Slots {
+			if st.Slots[i].ID == slotID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return errors.New("指定的端口槽位不存在")
+		}
+		slot := st.Slots[idx]
+		oldPort = slot.ExtPort
+		if !reroll && newExtPort == oldPort {
+			cp := slot
+			updated = &cp
+			return nil
+		}
+
+		used, err := loadUsedPorts(slot.ExtIP)
+		if err != nil {
+			return err
+		}
+		for p := range collectFortiUsedPorts(cfg, slot.ExtIP) {
+			used[p] = true
+		}
+
+		if slot.Mapped && fc == nil {
+			return errors.New("当前槽位已开启飞塔转发，需先完善飞塔 API 连接配置后再更改外网端口")
+		}
+
+		maxAttempts := 1
+		if reroll {
+			maxAttempts = 8
+		}
+		skip := map[int]bool{}
+		var chosenPort int
+		var newVIPNames []string
+		var newBucket string
+		var lastErr error
+
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			cand := newExtPort
+			if reroll {
+				var pErr error
+				cand, pErr = pickFreeExtPort(cfg, used, skip)
+				if pErr != nil {
+					return pErr
+				}
+			} else if used[cand] {
+				return fmt.Errorf("目标外网端口 %s:%d 已被占用，请更换其他端口", slot.ExtIP, cand)
+			}
+
+			if !slot.Mapped {
+				chosenPort = cand
+				break
+			}
+
+			// Migrate FortiGate VIP(s) atomically: create new VIP(s) & add to group BEFORE deleting old VIP(s).
+			srcFilter := BuildSrcFilter(st.Whitelist, cfg.RequireWhitelistBeforeOpen)
+			vipStatus := "enable"
+			if st.Suspended || st.StatusSuspendedHint(svc) {
+				vipStatus = "disable"
+			}
+			intIP := slot.IntIP
+			if ipNow, iErr := SelectInternalIPv4(svc, cfg); iErr == nil {
+				intIP = ipNow
+			}
+			newBucket = slot.VIPGroup
+			if newBucket == "" {
+				b, _, bErr := fc.ChooseTargetBucket(prefix, maxVIPsPerBucket)
+				if bErr != nil {
+					return bErr
+				}
+				newBucket = b
+			}
+			comment := fmt.Sprintf("idc:%s vm:%d %s", svc.ID, svc.VMID, slot.Remark)
+			if len([]rune(comment)) > 200 {
+				comment = string([]rune(comment)[:200])
+			}
+			protos := protocolVIPList(slot.Protocol)
+			var created []string
+			var bound []string
+			rollback := func() {
+				for _, vn := range bound {
+					_ = fc.RemoveVIPFromGroup(newBucket, slot.ExtIP, extIntf, policyID, prefix, vn)
+				}
+				for _, vn := range created {
+					_ = fc.DeleteVIP(vn)
+				}
+			}
+			conflict := false
+			for _, pr := range protos {
+				vn := VIPName(svc.ID, cand, pr)
+				if cErr := fc.CreateVIP(vn, slot.ExtIP, extIntf, pr, cand, intIP, slot.IntPort, srcFilter, vipStatus, comment); cErr != nil {
+					lastErr = cErr
+					if errors.Is(cErr, errConflict) && reroll {
+						skip[cand] = true
+						conflict = true
+					}
+					rollback()
+					created = nil
+					break
+				}
+				created = append(created, vn)
+				if aErr := fc.AddVIPToGroup(newBucket, extIntf, policyID, vn); aErr != nil {
+					lastErr = aErr
+					rollback()
+					created = nil
+					break
+				}
+				bound = append(bound, vn)
+			}
+			if len(created) == len(protos) {
+				chosenPort = cand
+				newVIPNames = created
+				slot.IntIP = intIP
+				break
+			}
+			if conflict {
+				continue
+			}
+			return lastErr
+		}
+
+		if chosenPort == 0 {
+			if lastErr != nil {
+				return lastErr
+			}
+			return errors.New("变更外网端口失败，请重试")
+		}
+
+		oldVIPs := append([]string{}, slot.VIPNames...)
+		oldBucket := slot.VIPGroup
+		if oldBucket == "" {
+			oldBucket = prefix
+		}
+
+		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
+		lease := &PortLeaseRecord{
+			ServiceID: svc.ID,
+			Hostname:  svc.Hostname,
+			SlotID:    slot.ID,
+			Mapped:    slot.Mapped,
+			Protocol:  slot.Protocol,
+			ExtIP:     slot.ExtIP,
+			ExtPort:   chosenPort,
+			IntIP:     slot.IntIP,
+			IntPort:   slot.IntPort,
+			VIPNames:  newVIPNames,
+			VIPGroup:  newBucket,
+			CreatedAt: slot.AllocatedAt,
+		}
+		if err := savePortLease(lease); err != nil {
+			return err
+		}
+		_ = host.KVDelete(portKVKey(slot.ExtIP, oldPort))
+
+		// Clean up old VIPs from FortiGate now that new VIPs & leases are committed.
+		if slot.Mapped && fc != nil {
+			for _, vn := range oldVIPs {
+				_ = fc.RemoveVIPFromGroup(oldBucket, slot.ExtIP, extIntf, policyID, prefix, vn)
+				_ = fc.DeleteVIP(vn)
+			}
+		}
+
+		slot.ExtPort = chosenPort
+		if slot.Mapped {
+			slot.VIPNames = newVIPNames
+			slot.VIPGroup = newBucket
+		}
+		slot.UpdatedAt = now
+		st.Slots[idx] = slot
+		st.LastSyncAt = now
+		st.LastSyncOK = true
+		st.SyncError = ""
+		if err := saveServiceState(st); err != nil {
+			return err
+		}
+		cp := slot
+		updated = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	detail := fmt.Sprintf("管理员调整外网端口 %s:%d → %d", updated.ExtIP, oldPort, updated.ExtPort)
+	host.Audit("nat.admin.extport", "service", svc.ID, detail, "ok")
+	appendAuditLog(staffLabel, svc.ID, svc.Hostname, "改外网端口", detail, "info")
+	return updated, oldPort, nil
+}
+
+// AdminRerollAllSlots re-randomizes every slot's external port on a VM (staff only).
+func AdminRerollAllSlots(cfg *Settings, svc *sdk.Service, staffLabel string) (int, error) {
+	if svc == nil {
+		return 0, errors.New("缺少服务信息")
+	}
+	st, found, err := loadServiceState(svc.ID)
+	if err != nil || !found || len(st.Slots) == 0 {
+		return 0, errors.New("当前实例暂无可重随的端口槽位")
+	}
+	count := 0
+	for _, s := range st.Slots {
+		if _, _, err := AdminChangeSlotExtPort(cfg, svc, staffLabel, s.ID, 0, true); err != nil {
+			return count, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+// AdminAddSlot allows STAFF ONLY to add one new fixed external port slot to a VM.
+func AdminAddSlot(cfg *Settings, svc *sdk.Service, staffLabel, extPortStr string) (*PortSlot, error) {
+	if svc == nil {
+		return nil, errors.New("缺少服务信息")
+	}
+	st0, _, err := loadServiceState(svc.ID)
+	if err != nil {
+		return nil, err
+	}
+	tiers := loadPlanTiers()
+	pools := loadIPPools(cfg)
+	eq := ResolveQuota(cfg, svc, tiers, st0.Override, pools)
+	if eq.PublicIP == "" {
+		eq.PublicIP = cfg.NATPublicIP
+	}
+
+	customPort := 0
+	if extPortStr != "" {
+		p, err := strconv.Atoi(extPortStr)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, errors.New("指定外网端口必须在 1–65535 之间")
+		}
+		if cfg.ReservedPorts[p] {
+			return nil, fmt.Errorf("公网端口 %d 属于系统保留端口，禁止分配", p)
+		}
+		customPort = p
+	}
+
+	var added *PortSlot
+	err = withPoolLock(eq.PublicIP, func() error {
+		st, _, err := loadServiceState(svc.ID)
+		if err != nil {
+			return err
+		}
+		used, err := loadUsedPorts(eq.PublicIP)
+		if err != nil {
+			return err
+		}
+		for p := range collectFortiUsedPorts(cfg, eq.PublicIP) {
+			used[p] = true
+		}
+		extPort := customPort
+		if extPort == 0 {
+			extPort, err = pickFreeExtPort(cfg, used, nil)
+			if err != nil {
+				return err
+			}
+		} else if used[extPort] {
+			return fmt.Errorf("公网端口 %s:%d 已被占用", eq.PublicIP, extPort)
+		}
+
+		now := nowUTC().Format("2006-01-02 15:04:05 UTC")
+		slot := PortSlot{
+			ID:          randomID("s"),
+			ExtIP:       eq.PublicIP,
+			ExtPort:     extPort,
+			Mapped:      false,
+			AllocatedAt: now,
+		}
+		lease := PortLeaseRecord{
+			ServiceID: svc.ID,
+			Hostname:  svc.Hostname,
+			SlotID:    slot.ID,
+			Mapped:    false,
+			ExtIP:     eq.PublicIP,
+			ExtPort:   extPort,
+			CreatedAt: now,
+		}
+		if err := savePortLease(&lease); err != nil {
+			return err
+		}
+		st.Slots = append(st.Slots, slot)
+		ensureStateFromService(st, svc, cfg, eq)
+		if err := saveServiceState(st); err != nil {
+			_ = host.KVDelete(portKVKey(eq.PublicIP, extPort))
+			return err
+		}
+		cp := slot
+		added = &cp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	detail := fmt.Sprintf("管理员新增固定外网端口 %s:%d", added.ExtIP, added.ExtPort)
+	host.Audit("nat.admin.slot_add", "service", svc.ID, detail, "ok")
+	appendAuditLog(staffLabel, svc.ID, svc.Hostname, "新增外网端口", detail, "success")
+	return added, nil
+}
+
+// AdminDeleteSlot allows STAFF ONLY to delete a port slot (and its FortiGate VIP if mapped).
+func AdminDeleteSlot(cfg *Settings, svcID, hostname, staffLabel, slotID string) (*PortSlot, error) {
+	if slotID == "" {
+		return nil, errors.New("缺少槽位 ID")
+	}
+	st0, found, err := loadServiceState(svcID)
+	if err != nil || !found {
+		return nil, errors.New("未找到该服务的端口记录")
+	}
+	var target *PortSlot
+	for i := range st0.Slots {
+		if st0.Slots[i].ID == slotID {
+			cp := st0.Slots[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		return nil, errors.New("指定的端口槽位不存在")
+	}
+
+	var fc *FortiClient
+	if target.Mapped {
+		fc, err = newFortiClient(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	pools := loadIPPools(cfg)
+	extIntf, prefix, policyID := poolMetaForIP(pools, cfg, target.ExtIP)
+
+	err = withPoolLock(target.ExtIP, func() error {
+		if target.Mapped && fc != nil {
+			for _, vn := range target.VIPNames {
+				if err := fc.RemoveVIPFromGroup(target.VIPGroup, target.ExtIP, extIntf, policyID, prefix, vn); err != nil {
+					return err
+				}
+				if err := fc.DeleteVIP(vn); err != nil {
+					return err
+				}
 			}
 		}
 		_ = host.KVDelete(portKVKey(target.ExtIP, target.ExtPort))
@@ -414,13 +941,13 @@ func DeleteMapping(cfg *Settings, svcID, hostname, actorLabel, mappingID string)
 		if err != nil {
 			return err
 		}
-		var newKept []PortMappingRecord
-		for _, item := range st2.Mappings {
-			if item.ID != mappingID {
-				newKept = append(newKept, item)
+		var kept []PortSlot
+		for _, item := range st2.Slots {
+			if item.ID != slotID {
+				kept = append(kept, item)
 			}
 		}
-		st2.Mappings = newKept
+		st2.Slots = kept
 		st2.LastSyncAt = nowUTC().Format("2006-01-02 15:04:05 UTC")
 		st2.LastSyncOK = true
 		st2.SyncError = ""
@@ -429,9 +956,9 @@ func DeleteMapping(cfg *Settings, svcID, hostname, actorLabel, mappingID string)
 	if err != nil {
 		return nil, err
 	}
-	detail := fmt.Sprintf("删除 %s %s:%d -> %s:%d", ProtocolLabel(target.Protocol), target.ExtIP, target.ExtPort, target.IntIP, target.IntPort)
-	host.Audit("nat.mapping.delete", "service", svcID, detail, "ok")
-	appendAuditLog(actorLabel, svcID, hostname, "删除映射", detail, "warning")
+	detail := fmt.Sprintf("管理员删除固定外网端口槽位 %s:%d", target.ExtIP, target.ExtPort)
+	host.Audit("nat.admin.slot_delete", "service", svcID, detail, "ok")
+	appendAuditLog(staffLabel, svcID, hostname, "删除外网槽位", detail, "warning")
 	return target, nil
 }
 
@@ -546,10 +1073,18 @@ func ReplaceWhitelistIPs(cfg *Settings, svc *sdk.Service, actorLabel string, act
 }
 
 func applyWhitelistUpdate(cfg *Settings, svc *sdk.Service, actorLabel string, next []string, eq EffectiveQuota, detail string) error {
-	fc, err := newFortiClient(cfg)
+	var fc *FortiClient
+	stPre, _, err := loadServiceState(svc.ID)
 	if err != nil {
 		return err
 	}
+	if stPre.MappedCount() > 0 || cfg.ReadyForAPI() == nil {
+		fc, err = newFortiClient(cfg)
+		if err != nil && stPre.MappedCount() > 0 {
+			return err
+		}
+	}
+	pools := loadIPPools(cfg)
 	return withPoolLock("svc:"+svc.ID, func() error {
 		st, _, err := loadServiceState(svc.ID)
 		if err != nil {
@@ -562,36 +1097,41 @@ func applyWhitelistUpdate(cfg *Settings, svc *sdk.Service, actorLabel string, ne
 			vipStatus = "disable"
 		}
 
-		// Sync src-filter to all active VIPs of this VM on FortiGate.
-		for _, m := range st.Mappings {
-			intIP := m.IntIP
-			if st.InternalIP != "" {
-				intIP = st.InternalIP
-			}
-			for _, vn := range m.VIPNames {
-				err := fc.UpdateVIP(vn, map[string]any{
-					"src-filter": srcFilter,
-					"status":     vipStatus,
-				})
-				if errors.Is(err, errNotFound) {
-					pr := "tcp"
-					if strings.HasSuffix(vn, "-udp") {
-						pr = "udp"
-					}
-					err = fc.CreateVIP(vn, m.ExtIP, eq.ExtInterface, pr, m.ExtPort, intIP, m.IntPort, srcFilter, vipStatus, m.Remark)
-					if err == nil {
-						grp := m.VIPGroup
-						if grp == "" {
-							grp = eq.VIPGrpPrefix
-						}
-						err = fc.AddVIPToGroup(grp, eq.ExtInterface, eq.PolicyID, vn)
-					}
+		if fc != nil {
+			for _, s := range st.Slots {
+				if !s.Mapped {
+					continue
 				}
-				if err != nil {
-					st.LastSyncOK = false
-					st.SyncError = err.Error()
-					_ = saveServiceState(st)
-					return fmt.Errorf("下发白名单至飞塔 VIP %s 失败: %w", vn, err)
+				extIntf, prefix, policyID := poolMetaForIP(pools, cfg, s.ExtIP)
+				intIP := s.IntIP
+				if st.InternalIP != "" {
+					intIP = st.InternalIP
+				}
+				for _, vn := range s.VIPNames {
+					uErr := fc.UpdateVIP(vn, map[string]any{
+						"src-filter": srcFilter,
+						"status":     vipStatus,
+					})
+					if errors.Is(uErr, errNotFound) {
+						pr := "tcp"
+						if strings.HasSuffix(vn, "-udp") {
+							pr = "udp"
+						}
+						uErr = fc.CreateVIP(vn, s.ExtIP, extIntf, pr, s.ExtPort, intIP, s.IntPort, srcFilter, vipStatus, s.Remark)
+						if uErr == nil {
+							grp := s.VIPGroup
+							if grp == "" {
+								grp = prefix
+							}
+							uErr = fc.AddVIPToGroup(grp, extIntf, policyID, vn)
+						}
+					}
+					if uErr != nil {
+						st.LastSyncOK = false
+						st.SyncError = uErr.Error()
+						_ = saveServiceState(st)
+						return fmt.Errorf("下发白名单至飞塔 VIP %s 失败: %w", vn, uErr)
+					}
 				}
 			}
 		}
@@ -613,17 +1153,18 @@ func applyWhitelistUpdate(cfg *Settings, svc *sdk.Service, actorLabel string, ne
 	})
 }
 
-// SyncServiceToFortiGate forces full reconciliation of a single VM's KV mappings onto FortiGate.
+// SyncServiceToFortiGate forces full reconciliation of a single VM's mapped slots onto FortiGate.
 func SyncServiceToFortiGate(cfg *Settings, svc *sdk.Service, actorLabel string) error {
 	if svc == nil {
 		return errors.New("缺少服务信息")
 	}
-	st, _, err := loadServiceState(svc.ID)
+	st0, _, err := loadServiceState(svc.ID)
 	if err != nil {
 		return err
 	}
-	eq := ResolveQuota(cfg, svc, loadPlanTiers(), st.Override, loadIPPools(cfg))
-	if !eq.Enabled && len(st.Mappings) == 0 {
+	pools := loadIPPools(cfg)
+	eq := ResolveQuota(cfg, svc, loadPlanTiers(), st0.Override, pools)
+	if !eq.Enabled && st0.MappedCount() == 0 {
 		return errors.New(eq.DisabledReason)
 	}
 	fc, err := newFortiClient(cfg)
@@ -641,45 +1182,51 @@ func SyncServiceToFortiGate(cfg *Settings, svc *sdk.Service, actorLabel string) 
 		if st.Suspended || st.StatusSuspendedHint(svc) {
 			vipStatus = "disable"
 		}
-		for i := range st.Mappings {
-			m := &st.Mappings[i]
-			intIP := m.IntIP
+		synced := 0
+		for i := range st.Slots {
+			s := &st.Slots[i]
+			if !s.Mapped {
+				continue
+			}
+			extIntf, prefix, policyID := poolMetaForIP(pools, cfg, s.ExtIP)
+			intIP := s.IntIP
 			if st.InternalIP != "" {
 				intIP = st.InternalIP
-				m.IntIP = intIP
+				s.IntIP = intIP
 			}
-			for _, vn := range m.VIPNames {
-				err := fc.UpdateVIP(vn, map[string]any{
+			for _, vn := range s.VIPNames {
+				uErr := fc.UpdateVIP(vn, map[string]any{
 					"mappedip":   []map[string]string{{"range": intIP}},
-					"mappedport": strconv.Itoa(m.IntPort),
+					"mappedport": strconv.Itoa(s.IntPort),
 					"src-filter": srcFilter,
 					"status":     vipStatus,
 				})
-				if errors.Is(err, errNotFound) {
+				if errors.Is(uErr, errNotFound) {
 					pr := "tcp"
 					if strings.HasSuffix(vn, "-udp") {
 						pr = "udp"
 					}
-					grp := m.VIPGroup
+					grp := s.VIPGroup
 					if grp == "" {
-						grp, _, err = fc.ChooseTargetBucket(eq.VIPGrpPrefix, maxVIPsPerBucket)
-						if err != nil {
-							return err
+						grp, _, uErr = fc.ChooseTargetBucket(prefix, maxVIPsPerBucket)
+						if uErr != nil {
+							return uErr
 						}
-						m.VIPGroup = grp
+						s.VIPGroup = grp
 					}
-					err = fc.CreateVIP(vn, m.ExtIP, eq.ExtInterface, pr, m.ExtPort, intIP, m.IntPort, srcFilter, vipStatus, m.Remark)
-					if err == nil {
-						err = fc.AddVIPToGroup(grp, eq.ExtInterface, eq.PolicyID, vn)
+					uErr = fc.CreateVIP(vn, s.ExtIP, extIntf, pr, s.ExtPort, intIP, s.IntPort, srcFilter, vipStatus, s.Remark)
+					if uErr == nil {
+						uErr = fc.AddVIPToGroup(grp, extIntf, policyID, vn)
 					}
 				}
-				if err != nil {
+				if uErr != nil {
 					st.LastSyncOK = false
-					st.SyncError = err.Error()
+					st.SyncError = uErr.Error()
 					_ = saveServiceState(st)
-					return err
+					return uErr
 				}
 			}
+			synced++
 		}
 		st.LastSyncAt = nowUTC().Format("2006-01-02 15:04:05 UTC")
 		st.LastSyncOK = true
@@ -687,7 +1234,7 @@ func SyncServiceToFortiGate(cfg *Settings, svc *sdk.Service, actorLabel string) 
 		if err := saveServiceState(st); err != nil {
 			return err
 		}
-		appendAuditLog(actorLabel, svc.ID, svc.Hostname, "同步飞塔", fmt.Sprintf("全量校对 %d 条映射", len(st.Mappings)), "info")
+		appendAuditLog(actorLabel, svc.ID, svc.Hostname, "同步飞塔", fmt.Sprintf("全量校对 %d 条激活映射", synced), "info")
 		return nil
 	})
 }
@@ -734,7 +1281,7 @@ func RunHealthCheck(cfg *Settings) *FortiHealthSnapshot {
 	return snap
 }
 
-// ScanReconcile compares all KV service mappings against live FortiGate VIPs.
+// ScanReconcile compares all active KV slot mappings against live FortiGate VIPs.
 func ScanReconcile(cfg *Settings) (*ReconcileReport, error) {
 	fc, err := newFortiClient(cfg)
 	if err != nil {
@@ -760,8 +1307,11 @@ func ScanReconcile(cfg *Settings) (*ReconcileReport, error) {
 		ScannedAt: nowUTC().Format("2006-01-02 15:04:05 UTC"),
 	}
 	for _, st := range states {
-		for _, m := range st.Mappings {
-			for _, vn := range m.VIPNames {
+		for _, s := range st.Slots {
+			if !s.Mapped {
+				continue
+			}
+			for _, vn := range s.VIPNames {
 				expected[vn] = true
 				if _, ok := live[vn]; ok {
 					rep.MatchedCount++
@@ -770,9 +1320,9 @@ func ScanReconcile(cfg *Settings) (*ReconcileReport, error) {
 						ServiceID: st.ServiceID,
 						Hostname:  st.Hostname,
 						VIPName:   vn,
-						ExtPort:   m.ExtPort,
-						IntPort:   m.IntPort,
-						Protocol:  m.Protocol,
+						ExtPort:   s.ExtPort,
+						IntPort:   s.IntPort,
+						Protocol:  s.Protocol,
 					})
 				}
 			}
@@ -795,7 +1345,7 @@ func ScanReconcile(cfg *Settings) (*ReconcileReport, error) {
 		}
 	}
 	sort.Slice(rep.OrphanVIPs, func(i, j int) bool { return rep.OrphanVIPs[i].Name < rep.OrphanVIPs[j].Name })
-	sort.Slice(rep.MissingVIPs, func(i, j int) bool { return rep.MissingVIPs[i].VIPName < rep.MissingVIPs[j].VIPName })
+	sort.Slice(rep.MissingVIPs, func(i, j int) bool { return rep.MissingVIPs[i].VIPName < rep.MissingVIPs[i].VIPName })
 	saveReconcileReport(rep)
 	return rep, nil
 }
@@ -828,4 +1378,12 @@ func CleanupOrphanVIP(cfg *Settings, vipName, extIP, actorLabel string) error {
 	host.Audit("nat.orphan.cleanup", "vip", vipName, "清理孤儿 VIP "+vipName, "ok")
 	appendAuditLog(actorLabel, "", "", "清理孤儿 VIP", vipName+" ("+extIP+")", "warning")
 	return nil
+}
+
+func joinInts(nums []int) string {
+	s := make([]string, len(nums))
+	for i, n := range nums {
+		s[i] = strconv.Itoa(n)
+	}
+	return strings.Join(s, ", ")
 }

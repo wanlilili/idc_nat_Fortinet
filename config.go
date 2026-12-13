@@ -14,7 +14,7 @@ import (
 const (
 	blackholeWhitelistIP = "192.0.2.1" // RFC 5737 TEST-NET-1: never leaks 0.0.0.0/0 when whitelist empty
 	defaultPortMin       = 10000
-	defaultPortMax       = 60000
+	defaultPortMax       = 65535
 	defaultPolicyID      = 20
 	maxVIPsPerBucket     = 900 // FortiOS hard limit is 1024 members per vipgrp
 )
@@ -38,7 +38,6 @@ type Settings struct {
 	ProPlans                   map[string]bool
 	DefaultPortQuota           int
 	DefaultWhitelistQuota      int
-	AllowCustomExtPort         bool
 	RequireWhitelistBeforeOpen bool
 }
 
@@ -74,7 +73,6 @@ func parseSettings(raw map[string]string) (*Settings, error) {
 		ProPlans:                   parseCSVSet(raw["tier_pro_plans"]),
 		DefaultPortQuota:           5,
 		DefaultWhitelistQuota:      3,
-		AllowCustomExtPort:         parseBoolDefault(raw["allow_custom_ext_port"], true),
 		RequireWhitelistBeforeOpen: parseBoolDefault(raw["require_whitelist_before_open"], true),
 	}
 	if s.FortigateVDOM == "" {

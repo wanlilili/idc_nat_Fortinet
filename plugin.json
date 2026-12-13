@@ -1,9 +1,9 @@
 {
   "id": "idc_nat_fortinet",
   "name": "飞塔 NAT 端口映射",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "wanlilili",
-  "description": "对接 FortiGate VM REST API，实现客户自助 IPv4 NAT 端口映射、严格公网 IP 白名单（src-filter）、双档套餐配额（5端口/3白名单 与 10端口/5白名单）、VIPGrp 自动分桶、公网入口池及生命周期自动清理。",
+  "description": "对接 FortiGate VM REST API，按套餐配额（5端口/3白名单 与 10端口/5白名单）从 10000-65535 自动为实例固定随机分配公网端口槽位，客户仅可修改内网转发端口与白名单，外部公网端口仅限管理员变更。",
   "abi": 1,
   "entry": "plugin.wasm",
   "permissions": [
@@ -17,6 +17,7 @@
     "$config"
   ],
   "events": [
+    "service.provisioned",
     "service.suspended",
     "service.unsuspended",
     "service.terminated",
@@ -69,7 +70,7 @@
       "type": "text",
       "required": true,
       "default": "123.129.211.233",
-      "help": "用于新建 VIP 的默认外网公网 IP（如 123.129.211.233）。可在后台工作台扩展多公网 IP 池。"
+      "help": "用于新建固定端口槽位的默认外网公网 IP（如 123.129.211.233）。可在后台工作台扩展多公网 IP 池。"
     },
     {
       "key": "ext_interface",
@@ -96,18 +97,18 @@
     },
     {
       "key": "port_range",
-      "label": "可分配公网端口池",
+      "label": "随机公网端口池范围",
       "type": "text",
       "required": true,
-      "default": "10000-60000",
-      "help": "格式：起始端口-结束端口（例如 10000-60000）。"
+      "default": "10000-65535",
+      "help": "开通服务时从该范围自动随机分配并锁定套餐对应数量的固定外网端口（默认 10000-65535，外部端口仅限管理员更改）。"
     },
     {
       "key": "reserved_ports",
-      "label": "系统保留端口（禁止客户占用）",
+      "label": "系统保留端口（禁止自动分配）",
       "type": "text",
       "default": "22,80,443,3389,8006,8443,8964",
-      "help": "逗号分隔或区间（如 22,80,443,8000-8100），避免与管理口及敏感端口冲突。"
+      "help": "逗号分隔或区间（如 22,80,443,8000-8100），随机分配时自动避开这些保留端口。"
     },
     {
       "key": "internal_cidr",
@@ -121,28 +122,28 @@
       "label": "启用的计算节点",
       "type": "multiselect",
       "source": "nodes",
-      "help": "限定哪些 PVE 节点的虚拟机展示 NAT 面板；留空表示所有节点均生效。"
+      "help": "限定哪些 PVE 节点的虚拟机展示 NAT 面板并分配固定端口；留空表示所有节点均生效。"
     },
     {
       "key": "tier_standard_plans",
-      "label": "基础套餐（5 端口 / 3 IP 白名单）",
+      "label": "基础套餐（5 固定端口 / 3 IP 白名单）",
       "type": "multiselect",
       "source": "plans",
-      "help": "一键勾选适用“5 个 NAT 入站端口 + 最多 3 个白名单 IP”档位的套餐。"
+      "help": "勾选后自动为该套餐实例随机锁定 5 个固定外网端口 + 最多 3 个白名单 IP；客户仅可修改内网映射端口。"
     },
     {
       "key": "tier_pro_plans",
-      "label": "高阶套餐（10 端口 / 5 IP 白名单）",
+      "label": "高阶套餐（10 固定端口 / 5 IP 白名单）",
       "type": "multiselect",
       "source": "plans",
-      "help": "一键勾选适用“10 个 NAT 入站端口 + 最多 5 个白名单 IP”档位的套餐；优先级高于基础套餐。"
+      "help": "勾选后自动为该套餐实例随机锁定 10 个固定外网端口 + 最多 5 个白名单 IP；优先级高于基础套餐。"
     },
     {
       "key": "default_port_quota",
-      "label": "未匹配套餐默认端口配额",
+      "label": "未匹配套餐默认固定端口数",
       "type": "number",
       "default": "5",
-      "help": "未勾选在上方任一档位（也未在后台覆盖）时的默认端口上限；填 0 表示仅勾选套餐可用 NAT。"
+      "help": "未勾选在上方任一档位（也未在后台覆盖）时的默认固定外网端口数；填 0 表示仅勾选套餐可用 NAT。"
     },
     {
       "key": "default_whitelist_quota",
@@ -150,13 +151,6 @@
       "type": "number",
       "default": "3",
       "help": "未匹配套餐时的默认白名单 IP 上限。"
-    },
-    {
-      "key": "allow_custom_ext_port",
-      "label": "允许客户指定空闲公网端口",
-      "type": "bool",
-      "default": "true",
-      "help": "开启后客户新建映射时可在自动分配或手动挑选公网端口之间切换。"
     },
     {
       "key": "require_whitelist_before_open",

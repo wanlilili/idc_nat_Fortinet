@@ -16,42 +16,111 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 	staffLabel := actorName(req)
 	activeTab := TrimInput(req.Input, "tab")
 
+	// Defense in depth: non-staff actor can never mutate external ports or admin overrides.
+	if req.Action != "" && req.Action != "refresh" && req.Action != "copy" && req.Actor.Type != "staff" {
+		return &sdk.Response{UserError: "仅管理员账号可执行此后台 NAT 操作"}
+	}
+
 	switch req.Action {
 	case "", "refresh", "copy":
+		if _, err := EnsureServiceSlots(cfg, svc, "admin:panel"); err != nil {
+			host.Log("warn", "admin ensure slots: "+err.Error())
+		}
 		if activeTab == "" {
 			activeTab = "ports"
 		}
 		return renderAdminServicePanel(cfg, svc, activeTab, nil, "")
 
-	case "port_create":
-		m, err := CreateMapping(cfg, svc, staffLabel, true, req.Input)
+	case "admin_ensure_slots":
+		added, err := EnsureServiceSlots(cfg, svc, staffLabel)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		msg := "端口槽位已满足当前套餐配额，无需补充"
+		if added > 0 {
+			msg = fmt.Sprintf("已为该实例补充生成 %d 个固定随机外部端口", added)
+		}
+		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{Tone: "success", Text: msg}, "admin ensure slots")
+
+	case "admin_slot_add":
+		extPortStr := ""
+		if TrimInput(req.Input, "port_mode") == "custom" || TrimInput(req.Input, "ext_port") != "" {
+			extPortStr = TrimInput(req.Input, "ext_port")
+		}
+		s, err := AdminAddSlot(cfg, svc, staffLabel, extPortStr)
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
 		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
 			Tone: "success",
-			Text: fmt.Sprintf("管理员新建映射成功：%s:%d → %s:%d", m.ExtIP, m.ExtPort, m.IntIP, m.IntPort),
-		}, fmt.Sprintf("admin create %s:%d", m.ExtIP, m.ExtPort))
+			Text: fmt.Sprintf("已为实例新增固定外网端口槽位 %s:%d", s.ExtIP, s.ExtPort),
+		}, fmt.Sprintf("admin add slot %s:%d", s.ExtIP, s.ExtPort))
 
-	case "port_update":
-		m, err := UpdateMapping(cfg, svc, staffLabel, true, req.Input)
+	case "admin_slot_change_ext":
+		slotID := TrimInput(req.Input, "slot_id")
+		newPort, err := strconv.Atoi(TrimInput(req.Input, "ext_port"))
+		if err != nil {
+			return &sdk.Response{UserError: "外部公网端口必须是整数"}
+		}
+		s, oldPort, err := AdminChangeSlotExtPort(cfg, svc, staffLabel, slotID, newPort, false)
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
 		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
 			Tone: "success",
-			Text: fmt.Sprintf("已更新映射 %s:%d → %d", m.ExtIP, m.ExtPort, m.IntPort),
-		}, fmt.Sprintf("admin update %s:%d", m.ExtIP, m.ExtPort))
+			Text: fmt.Sprintf("外部端口已从 %d 更改为 %s:%d（激活映射已自动迁移）", oldPort, s.ExtIP, s.ExtPort),
+		}, fmt.Sprintf("admin change extport %d->%d", oldPort, s.ExtPort))
 
-	case "port_delete":
-		m, err := DeleteMapping(cfg, svc.ID, svc.Hostname, staffLabel, TrimInput(req.Input, "mapping_id"))
+	case "admin_slot_reroll":
+		slotID := TrimInput(req.Input, "slot_id")
+		s, oldPort, err := AdminChangeSlotExtPort(cfg, svc, staffLabel, slotID, 0, true)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
+			Tone: "success",
+			Text: fmt.Sprintf("外部端口已从 %d 随机重随为 %s:%d", oldPort, s.ExtIP, s.ExtPort),
+		}, fmt.Sprintf("admin reroll %d->%d", oldPort, s.ExtPort))
+
+	case "admin_reroll_all":
+		n, err := AdminRerollAllSlots(cfg, svc, staffLabel)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
+			Tone: "success",
+			Text: fmt.Sprintf("已为该实例重随全部 %d 个固定外部端口", n),
+		}, "admin reroll all "+svc.ID)
+
+	case "admin_slot_delete":
+		s, err := AdminDeleteSlot(cfg, svc.ID, svc.Hostname, staffLabel, TrimInput(req.Input, "slot_id"))
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
 		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
 			Tone: "warning",
-			Text: fmt.Sprintf("已删除映射 %s:%d", m.ExtIP, m.ExtPort),
-		}, fmt.Sprintf("admin delete %s:%d", m.ExtIP, m.ExtPort))
+			Text: fmt.Sprintf("已删除外网端口槽位 %s:%d 并释放租约", s.ExtIP, s.ExtPort),
+		}, fmt.Sprintf("admin delete slot %s:%d", s.ExtIP, s.ExtPort))
+
+	case "slot_bind":
+		s, err := BindSlot(cfg, svc, staffLabel, true, req.Input)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
+			Tone: "success",
+			Text: fmt.Sprintf("已更新转发：%s:%d → %s:%d", s.ExtIP, s.ExtPort, s.IntIP, s.IntPort),
+		}, fmt.Sprintf("admin bind %s:%d->%d", s.ExtIP, s.ExtPort, s.IntPort))
+
+	case "slot_unbind":
+		s, err := UnbindSlot(cfg, svc, staffLabel, true, TrimInput(req.Input, "slot_id"))
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
+			Tone: "warning",
+			Text: fmt.Sprintf("已停用 %s:%d 的转发（槽位保留）", s.ExtIP, s.ExtPort),
+		}, fmt.Sprintf("admin unbind %s:%d", s.ExtIP, s.ExtPort))
 
 	case "wl_add":
 		ip := TrimInput(req.Input, "ip")
@@ -121,13 +190,15 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 		if err := saveServiceState(st); err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
+		added, _ := EnsureServiceSlots(cfg, svc, staffLabel)
 		desc := fmt.Sprintf("特批 %d端口 / %d白名单 disabled=%v", ports, wl, disabled)
 		host.Audit("nat.service.override", "service", svc.ID, desc, "ok")
 		appendAuditLog(staffLabel, svc.ID, svc.Hostname, "单机特批配额", desc, "info")
-		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
-			Tone: "success",
-			Text: "已保存该实例专属配额覆盖",
-		}, "admin override "+svc.ID)
+		msg := "已保存该实例专属配额覆盖"
+		if added > 0 {
+			msg = fmt.Sprintf("已保存特批配额并自动补齐 %d 个固定外部端口", added)
+		}
+		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{Tone: "success", Text: msg}, "admin override "+svc.ID)
 
 	case "admin_override_clear":
 		st, _, err := loadServiceState(svc.ID)
@@ -150,7 +221,7 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 		}
 		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
 			Tone: "warning",
-			Text: "已清理该实例在飞塔和 KV 中的全部 NAT 规则并释放公网端口",
+			Text: "已清理该实例在飞塔和 KV 中的全部 NAT 规则并释放全部固定端口租约",
 		}, "admin purge "+svc.ID)
 	}
 
@@ -190,43 +261,67 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 
 	overrideModal := &sdk.ModalSpec{
 		Title:       "调整单台实例 NAT 配额 · " + svc.Hostname,
-		Description: "用于为特定大客户单独扩容（如临时放宽至 20 端口 / 10 白名单）或单机禁用 NAT。",
+		Description: "提高固定端口配额后系统会自动补随差额；外部端口仍可在本页逐行修改。",
 		SubmitLabel: "保存单机覆盖",
 		Fields: []sdk.FormField{
 			{Key: "disabled", Label: "禁止该实例使用 NAT 面板", Type: "bool", Value: curDis},
-			{Key: "port_quota", Label: "NAT 端口上限", Type: "number", Value: strconv.Itoa(curPorts), Required: true},
+			{Key: "port_quota", Label: "固定外部端口数上限", Type: "number", Value: strconv.Itoa(curPorts), Required: true},
 			{Key: "whitelist_quota", Label: "源 IP 白名单上限", Type: "number", Value: strconv.Itoa(curWL), Required: true},
 			{Key: "public_ip", Label: "指定专属公网入口 IP", Type: "select", Value: curPubOverride, Options: poolOpts},
 		},
 	}
 
-	createModal := buildCreateMappingModal(cfg, eq, true)
+	addSlotModal := &sdk.ModalSpec{
+		Title:       "管理员新增固定外网端口槽位 · " + svc.Hostname,
+		Description: "可从端口池随机分配一个空闲外网端口，或手动指定确切外网端口号。",
+		SubmitLabel: "确认添加槽位",
+		Fields: []sdk.FormField{
+			{
+				Key:      "port_mode",
+				Label:    "端口来源",
+				Type:     "select",
+				Value:    "auto",
+				Required: true,
+				Options: []sdk.SelectOption{
+					{Value: "auto", Label: fmt.Sprintf("从 %d–%d 随机分配空闲端口", cfg.PortMin, cfg.PortMax)},
+					{Value: "custom", Label: "管理员手动指定外网端口号"},
+				},
+			},
+			{
+				Key:         "ext_port",
+				Label:       "指定外部公网端口 (1–65535)",
+				Type:        "number",
+				Placeholder: "填写未被占用的非保留端口",
+				DependsOn:   &sdk.FieldDependency{Field: "port_mode", Equals: "custom"},
+			},
+		},
+	}
+
 	addWLModal := buildAddWhitelistModal(eq, len(st.Whitelist))
 
 	var topBtns []sdk.Button
-	if cfg.ReadyForAPI() == nil {
-		topBtns = append(topBtns,
-			sdk.Button{Label: "代建端口映射", Action: "port_create", Style: "primary", Modal: createModal},
-			sdk.Button{Label: "代添白名单 IP", Action: "wl_add", Style: "secondary", Modal: addWLModal},
-			sdk.Button{Label: "强刷飞塔同步", Action: "svc_sync", Style: "secondary"},
-		)
-	}
-	topBtns = append(topBtns, sdk.Button{
-		Label:  "调整单机配额",
-		Action: "admin_override",
-		Style:  "secondary",
-		Modal:  overrideModal,
-	})
-	if st.Override != nil {
+	topBtns = append(topBtns,
+		sdk.Button{Label: "新增外网端口槽位", Action: "admin_slot_add", Style: "primary", Modal: addSlotModal},
+		sdk.Button{Label: "按配额补齐槽位", Action: "admin_ensure_slots", Style: "secondary"},
+		sdk.Button{Label: "调整单机配额", Action: "admin_override", Style: "secondary", Modal: overrideModal},
+	)
+	if len(st.Slots) > 0 {
 		topBtns = append(topBtns, sdk.Button{
-			Label:  "清除特批",
-			Action: "admin_override_clear",
-			Style:  "ghost",
+			Label:        "重随全部外网端口",
+			Action:       "admin_reroll_all",
+			Style:        "danger",
+			ConfirmInput: "REROLL",
 		})
 	}
-	if len(st.Mappings) > 0 {
+	if cfg.ReadyForAPI() == nil && st.MappedCount() > 0 {
+		topBtns = append(topBtns, sdk.Button{Label: "强刷飞塔同步", Action: "svc_sync", Style: "secondary"})
+	}
+	if st.Override != nil {
+		topBtns = append(topBtns, sdk.Button{Label: "清除特批", Action: "admin_override_clear", Style: "ghost"})
+	}
+	if len(st.Slots) > 0 {
 		topBtns = append(topBtns, sdk.Button{
-			Label:        "清空全部 NAT 规则",
+			Label:        "清空全部槽位",
 			Action:       "svc_purge_admin",
 			Style:        "danger",
 			ConfirmInput: "PURGE",
@@ -237,41 +332,168 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 		{Label: "当前生效档位", Value: emptyFallback(eq.TierLabel, eq.DisabledReason), Tone: boolTone(eq.Enabled)},
 		{Label: "公网 NAT 入口", Value: eq.PublicIP, Mono: true},
 		{Label: "内网 IPv4 / 组", Value: intIPDisplay + " / " + eq.VIPGrpPrefix, Mono: true},
-		{Label: "已用端口 / 白名单", Value: fmt.Sprintf("%d/%d 端口 · %d/%d IP", len(st.Mappings), eq.PortQuota, len(st.Whitelist), eq.WhitelistQuota)},
+		{Label: "固定槽位 / 启用映射 / 白名单", Value: fmt.Sprintf("%d/%d 槽 · %d 已映射 · %d/%d IP", len(st.Slots), eq.PortQuota, st.MappedCount(), len(st.Whitelist), eq.WhitelistQuota)},
 	}
 	if len(svc.IPv6) > 0 {
 		kvSummary = append(kvSummary, sdk.KV{Label: "分配公网 IPv6", Value: strings.Join(svc.IPv6, ", "), Mono: true})
 	}
 
-	blocks := []sdk.Block{
-		{Type: "kv", Title: "运维控制台视图 · 实例 NAT 摘要", Items: kvSummary},
-		{Type: "actions", Buttons: topBtns},
-	}
+	adminSlotsBlocks := buildAdminServiceSlotsBlocks(cfg, svc, st)
 
-	blocks = append(blocks, sdk.Block{
-		Type:      "tabs",
-		ActiveTab: emptyFallback(activeTab, "ports"),
-		Tabs: []sdk.TabSpec{
-			{
-				ID:     "ports",
-				Label:  "端口列表",
-				Icon:   "Server",
-				Badge:  strconv.Itoa(len(st.Mappings)),
-				Blocks: buildClientPortsTab(cfg, svc, st, eq, cfg.ReadyForAPI() == nil && eq.Enabled, createModal, ""),
-			},
-			{
-				ID:     "whitelist",
-				Label:  "白名单列表",
-				Icon:   "Lock",
-				Badge:  strconv.Itoa(len(st.Whitelist)),
-				Blocks: buildClientWhitelistTab(cfg, svc, st, eq, cfg.ReadyForAPI() == nil && eq.Enabled, "", addWLModal),
+	blocks := []sdk.Block{
+		{Type: "kv", Title: "管理员运维视图 · 固定外网端口与内网映射控制", Items: kvSummary},
+		{Type: "actions", Buttons: topBtns},
+		{
+			Type:      "tabs",
+			ActiveTab: emptyFallback(activeTab, "ports"),
+			Tabs: []sdk.TabSpec{
+				{
+					ID:     "ports",
+					Label:  "固定外网端口（可改外口）",
+					Icon:   "Server",
+					Badge:  fmt.Sprintf("%d/%d", st.MappedCount(), len(st.Slots)),
+					Blocks: adminSlotsBlocks,
+				},
+				{
+					ID:     "whitelist",
+					Label:  "白名单管理",
+					Icon:   "Lock",
+					Badge:  fmt.Sprintf("%d/%d", len(st.Whitelist), eq.WhitelistQuota),
+					Blocks: buildClientWhitelistTab(cfg, svc, st, eq, true, "", addWLModal),
+				},
 			},
 		},
-	})
+	}
 
 	return &sdk.Response{
 		Blocks: blocks,
 		Notice: notice,
 		Audit:  audit,
 	}
+}
+
+func buildAdminServiceSlotsBlocks(cfg *Settings, svc *sdk.Service, st *ServiceNATState) []sdk.Block {
+	if len(st.Slots) == 0 {
+		return []sdk.Block{{
+			Type:  "callout",
+			Tone:  "info",
+			Title: "当前尚未生成固定端口槽位",
+			Text:  "点击上方「按配额补齐槽位」即可立即从端口池随机分配对应套餐数量的外网端口。",
+		}}
+	}
+
+	apiReady := cfg.ReadyForAPI() == nil
+	rows := make([]sdk.Row, 0, len(st.Slots))
+	for i, s := range st.Slots {
+		extAddr := fmt.Sprintf("%s:%d", s.ExtIP, s.ExtPort)
+		protoText, protoTone := "未配置", "neutral"
+		intAddr := "未绑定"
+		statusText, statusTone := "待绑定", "neutral"
+		curProto := "tcp"
+		curIntPort := ""
+
+		if s.Mapped {
+			protoText, protoTone = ProtocolLabel(s.Protocol), "info"
+			intAddr = fmt.Sprintf("%s:%d", s.IntIP, s.IntPort)
+			curProto = s.Protocol
+			curIntPort = strconv.Itoa(s.IntPort)
+			statusText, statusTone = "运行中", "success"
+			if st.Suspended {
+				statusText, statusTone = "已冻结", "warning"
+			}
+		}
+
+		btns := []sdk.Button{
+			{
+				Label:  "改外网端口",
+				Action: "admin_slot_change_ext",
+				Style:  "primary",
+				Values: map[string]string{"slot_id": s.ID},
+				Modal: &sdk.ModalSpec{
+					Title:       fmt.Sprintf("管理员变更外网端口 · 原端口 %d", s.ExtPort),
+					Description: "仅管理员可用。如果该槽位已启用飞塔转发，系统会先创建新端口 VIP 并绑定策略，成功后再回收旧端口 VIP，实现零丢规则迁移。",
+					SubmitLabel: "确认更换外网端口",
+					Fields: []sdk.FormField{
+						{
+							Key:      "ext_port",
+							Label:    "新的外部公网端口 (1–65535)",
+							Type:     "number",
+							Value:    strconv.Itoa(s.ExtPort),
+							Required: true,
+							Help:     "禁止填写系统保留端口或已被其他实例占用的端口。",
+						},
+					},
+				},
+			},
+			{
+				Label:   "随机换外口",
+				Action:  "admin_slot_reroll",
+				Style:   "secondary",
+				Confirm: fmt.Sprintf("确认将 %s 随机重随为一个新的空闲外网端口？", extAddr),
+				Values:  map[string]string{"slot_id": s.ID},
+			},
+		}
+		if apiReady {
+			btns = append(btns, sdk.Button{
+				Label:  "改内网端口",
+				Action: "slot_bind",
+				Style:  "secondary",
+				Values: map[string]string{"slot_id": s.ID},
+				Modal: &sdk.ModalSpec{
+					Title:       "代配置内网转发 · " + extAddr,
+					SubmitLabel: "保存并同步飞塔",
+					Fields: []sdk.FormField{
+						{
+							Key:      "protocol",
+							Label:    "协议",
+							Type:     "select",
+							Value:    curProto,
+							Required: true,
+							Options: []sdk.SelectOption{
+								{Value: "tcp", Label: "TCP"},
+								{Value: "udp", Label: "UDP"},
+								{Value: "tcp_udp", Label: "TCP+UDP"},
+							},
+						},
+						{Key: "int_port", Label: "内网端口", Type: "number", Value: curIntPort, Required: true},
+						{Key: "remark", Label: "备注", Type: "text", Value: s.Remark},
+					},
+				},
+			})
+		}
+		if s.Mapped && apiReady {
+			btns = append(btns, sdk.Button{
+				Label:  "停用转发",
+				Action: "slot_unbind",
+				Style:  "ghost",
+				Values: map[string]string{"slot_id": s.ID},
+			})
+		}
+		btns = append(btns, sdk.Button{
+			Label:   "删槽位",
+			Action:  "admin_slot_delete",
+			Style:   "danger",
+			Confirm: fmt.Sprintf("确认永久移除槽位 %s 并释放该外部端口回池？", extAddr),
+			Values:  map[string]string{"slot_id": s.ID},
+		})
+
+		rows = append(rows, sdk.Row{
+			Cells: []sdk.Cell{
+				{Text: fmt.Sprintf("#%d", i+1), Mono: true},
+				{Text: extAddr, Mono: true, Sub: emptyFallback(s.VIPGroup, "固定外网槽位")},
+				{Text: protoText, Tone: protoTone},
+				{Text: intAddr, Mono: s.Mapped},
+				{Text: emptyFallback(s.Remark, "—")},
+				{Text: statusText, Tone: statusTone},
+			},
+			Buttons: btns,
+		})
+	}
+
+	return []sdk.Block{{
+		Type:    "table",
+		Title:   fmt.Sprintf("实例固定外网端口槽位表（共 %d 个）", len(st.Slots)),
+		Columns: []string{"槽位", "公网入口", "协议", "内网目标", "备注", "状态"},
+		Rows:    rows,
+	}}
 }

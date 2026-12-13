@@ -18,43 +18,35 @@ func handleClientPanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 
 	switch req.Action {
 	case "", "refresh", "copy":
+		if _, err := EnsureServiceSlots(cfg, svc, "system:panel"); err != nil {
+			host.Log("warn", "auto ensure slots failed: "+err.Error())
+		}
 		if activeTab == "" {
 			activeTab = "ports"
 		}
 		return renderClientPanel(cfg, svc, activeTab, nil, "")
 
-	case "port_create":
-		m, err := CreateMapping(cfg, svc, actorLabel, false, req.Input)
+	case "slot_bind":
+		s, err := BindSlot(cfg, svc, actorLabel, false, req.Input)
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
 		notice := &sdk.Notice{
 			Tone: "success",
-			Text: fmt.Sprintf("映射成功：%s:%d → %s:%d（%s）", m.ExtIP, m.ExtPort, m.IntIP, m.IntPort, ProtocolLabel(m.Protocol)),
+			Text: fmt.Sprintf("映射生效：%s:%d → %s:%d（%s）", s.ExtIP, s.ExtPort, s.IntIP, s.IntPort, ProtocolLabel(s.Protocol)),
 		}
-		return renderClientPanel(cfg, svc, "ports", notice, fmt.Sprintf("create %s:%d->%s:%d", m.ExtIP, m.ExtPort, m.IntIP, m.IntPort))
+		return renderClientPanel(cfg, svc, "ports", notice, fmt.Sprintf("bind %s:%d->%s:%d", s.ExtIP, s.ExtPort, s.IntIP, s.IntPort))
 
-	case "port_update":
-		m, err := UpdateMapping(cfg, svc, actorLabel, false, req.Input)
-		if err != nil {
-			return &sdk.Response{UserError: err.Error()}
-		}
-		notice := &sdk.Notice{
-			Tone: "success",
-			Text: fmt.Sprintf("已更新端口映射 %s:%d → %s:%d", m.ExtIP, m.ExtPort, m.IntIP, m.IntPort),
-		}
-		return renderClientPanel(cfg, svc, "ports", notice, fmt.Sprintf("update %s:%d->%d", m.ExtIP, m.ExtPort, m.IntPort))
-
-	case "port_delete":
-		m, err := DeleteMapping(cfg, svc.ID, svc.Hostname, actorLabel, TrimInput(req.Input, "mapping_id"))
+	case "slot_unbind":
+		s, err := UnbindSlot(cfg, svc, actorLabel, false, TrimInput(req.Input, "slot_id"))
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
 		notice := &sdk.Notice{
 			Tone: "warning",
-			Text: fmt.Sprintf("已删除映射 %s:%d 并回收公网端口", m.ExtIP, m.ExtPort),
+			Text: fmt.Sprintf("已停止 %s:%d 的转发，固定公网端口已为您保留", s.ExtIP, s.ExtPort),
 		}
-		return renderClientPanel(cfg, svc, "ports", notice, fmt.Sprintf("delete %s:%d", m.ExtIP, m.ExtPort))
+		return renderClientPanel(cfg, svc, "ports", notice, fmt.Sprintf("unbind %s:%d", s.ExtIP, s.ExtPort))
 
 	case "wl_add":
 		ip := TrimInput(req.Input, "ip")
@@ -63,7 +55,7 @@ func handleClientPanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 		}
 		notice := &sdk.Notice{
 			Tone: "success",
-			Text: fmt.Sprintf("已添加白名单 IP：%s（全量 NAT 规则已实时放行）", ip),
+			Text: fmt.Sprintf("已添加白名单 IP：%s（已开启转发的端口实时放行）", ip),
 		}
 		return renderClientPanel(cfg, svc, "whitelist", notice, "whitelist add "+ip)
 
@@ -95,9 +87,12 @@ func handleClientPanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 		}
 		notice := &sdk.Notice{
 			Tone: "success",
-			Text: "已完成当前实例所有 NAT 规则与白名单的飞塔一致性校验",
+			Text: "已完成当前实例所有已开启 NAT 映射与白名单的飞塔校对",
 		}
 		return renderClientPanel(cfg, svc, "ports", notice, "sync service "+svc.ID)
+
+	case "admin_slot_change_ext", "admin_slot_reroll", "admin_reroll_all", "admin_slot_add", "admin_slot_delete", "admin_override", "admin_override_clear":
+		return &sdk.Response{UserError: "外部公网端口由系统固定分配，仅管理员可在后台调整外部端口"}
 	}
 
 	return renderClientPanel(cfg, svc, "ports", nil, "")
@@ -112,8 +107,8 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 	pools := loadIPPools(cfg)
 	eq := ResolveQuota(cfg, svc, tiers, st.Override, pools)
 
-	// Hide cleanly on non-NAT plans unless legacy mappings remain to manage/delete.
-	if !eq.Enabled && len(st.Mappings) == 0 && len(st.Whitelist) == 0 {
+	// Hide cleanly on non-NAT plans unless slots remain.
+	if !eq.Enabled && len(st.Slots) == 0 && len(st.Whitelist) == 0 {
 		return &sdk.Response{Hidden: true}
 	}
 
@@ -127,8 +122,10 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 	apiReady := cfg.ReadyForAPI() == nil
 	isActive := strings.EqualFold(svc.Status, "active") && !st.Suspended
 
-	// Quota usage percentages.
-	portPct := usagePct(len(st.Mappings), eq.PortQuota)
+	mappedCount := st.MappedCount()
+	slotTotal := len(st.Slots)
+	slotDenominator := maxInt(slotTotal, eq.PortQuota)
+	portPct := usagePct(mappedCount, slotDenominator)
 	wlPct := usagePct(len(st.Whitelist), eq.WhitelistQuota)
 
 	statusLabel := "白名单放行中"
@@ -140,15 +137,15 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 	case !isActive:
 		statusLabel = "实例已暂停 · 规则冻结"
 		statusTone = "warning"
-	case len(st.Mappings) == 0 && cfg.RequireWhitelistBeforeOpen && len(st.Whitelist) == 0:
-		statusLabel = "待初始化"
+	case mappedCount == 0:
+		statusLabel = "已分配固定端口 · 待配置内网转发"
 		statusTone = "info"
 	case cfg.RequireWhitelistBeforeOpen && len(st.Whitelist) == 0:
 		statusLabel = "未设白名单 · 入口锁定"
 		statusTone = "warning"
 	}
 
-	badges := []string{"IPv4 NAT", fmt.Sprintf("端口范围 %d–%d", cfg.PortMin, cfg.PortMax)}
+	badges := []string{"固定随机公网端口", "仅可修改内网端口"}
 	if len(svc.IPv6) > 0 {
 		badges = append(badges, "公网 IPv6 直连: "+svc.IPv6[0])
 	}
@@ -167,22 +164,9 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 		intIPSub = "IPv6 无需 NAT 直连"
 	}
 
-	createModal := buildCreateMappingModal(cfg, eq, false)
 	addWLModal := buildAddWhitelistModal(eq, len(st.Whitelist))
 
 	canMutate := apiReady && isActive && eq.Enabled
-	portDisabledReason := ""
-	switch {
-	case !apiReady:
-		portDisabledReason = "管理员尚未完成飞塔连接配置"
-	case !eq.Enabled:
-		portDisabledReason = eq.DisabledReason
-	case !isActive:
-		portDisabledReason = "仅运行中(active)服务器支持操作"
-	case len(st.Mappings) >= eq.PortQuota:
-		portDisabledReason = fmt.Sprintf("已达端口配额上限 (%d 个)", eq.PortQuota)
-	}
-
 	wlDisabledReason := ""
 	switch {
 	case !apiReady:
@@ -203,21 +187,18 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 			Style:     "secondary",
 		},
 		{
-			Label:          "新建端口映射",
-			Action:         "port_create",
-			Style:          "primary",
-			Disabled:       !canMutate || len(st.Mappings) >= eq.PortQuota,
-			DisabledReason: portDisabledReason,
-			Modal:          createModal,
-		},
-		buildQuickPresetMenu(canMutate && len(st.Mappings) < eq.PortQuota, portDisabledReason),
-		{
 			Label:          "添加白名单 IP",
 			Action:         "wl_add",
-			Style:          "secondary",
+			Style:          "primary",
 			Disabled:       !canMutate || len(st.Whitelist) >= eq.WhitelistQuota,
 			DisabledReason: wlDisabledReason,
 			Modal:          addWLModal,
+		},
+		{
+			Label:  "刷新端口状态",
+			Action: "refresh",
+			Values: map[string]string{"tab": emptyFallback(activeTab, "ports")},
+			Style:  "ghost",
 		},
 	}
 
@@ -225,18 +206,18 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 		Icon:        "Shield",
 		Eyebrow:     eq.TierLabel,
 		Title:       "NAT 公网入口 · " + eq.PublicIP,
-		Subtitle:    fmt.Sprintf("为实例 %s (%s) 提供高安全公网端口映射与源 IP 白名单防护", svc.Hostname, intIPDisplay),
+		Subtitle:    fmt.Sprintf("系统已为您固定随机分配 %d 个公网端口；外网端口不可更改，您可自由调整每个端口转发的内网目标端口", slotTotal),
 		StatusLabel: statusLabel,
 		StatusTone:  statusTone,
 		Badges:      badges,
 		Metrics: []sdk.HeroMetric{
 			{
-				Label:   "NAT 端口配额",
-				Value:   fmt.Sprintf("%d / %d 个", len(st.Mappings), eq.PortQuota),
-				Sub:     fmt.Sprintf("剩余可建 %d 个", maxInt(0, eq.PortQuota-len(st.Mappings))),
+				Label:   "固定公网端口映射",
+				Value:   fmt.Sprintf("%d / %d 已启用", mappedCount, slotTotal),
+				Sub:     fmt.Sprintf("已固定锁定 %d 个随机端口（仅管理员可改外口）", slotTotal),
 				Percent: portPct,
 				ShowBar: true,
-				Tone:    quotaTone(len(st.Mappings), eq.PortQuota),
+				Tone:    "info",
 			},
 			{
 				Label:   "源 IP 白名单配额",
@@ -257,17 +238,17 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 	}
 
 	if cfg.RequireWhitelistBeforeOpen && len(st.Whitelist) == 0 && eq.Enabled {
-		hero.GuideTitle = "快速上手 · 三步安全打通公网端口"
+		hero.GuideTitle = "快速上手 · 固定公网端口启用步骤"
 		hero.GuideTone = "warning"
-		hero.GuideText = "为保证服务器不被公网扫描爆破，当前未添加白名单前，飞塔入站规则默认锁闭（仅允许测试保留 IP 192.0.2.1）。"
+		hero.GuideText = "系统已固定分配您的专属公网端口号。为防爆破，当前未加白名单时飞塔入口自动锁定（仅 192.0.2.1）。"
 		hero.GuideSteps = []string{
-			"点击「添加白名单 IP」填入您的公网 IPv4",
-			"点击「新建端口映射」或「快捷预设」分配端口",
-			"使用 公网IP:分配端口 进行安全连接",
+			"点击「添加白名单 IP」填入本人公网 IPv4",
+			"在下方槽位点击「配置内网端口」或「快捷填入」指定 22/3389/80 等内网端口",
+			"使用 固定公网IP:端口 进行连接",
 		}
 	}
 
-	portsBlocks := buildClientPortsTab(cfg, svc, st, eq, canMutate, createModal, portDisabledReason)
+	portsBlocks := buildClientSlotsTab(cfg, svc, st, canMutate)
 	wlBlocks := buildClientWhitelistTab(cfg, svc, st, eq, canMutate, wlDisabledReason, addWLModal)
 	guideBlocks := buildClientConnectTab(svc, st, eq, intIPDisplay)
 
@@ -281,9 +262,9 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 		Tabs: []sdk.TabSpec{
 			{
 				ID:     "ports",
-				Label:  "端口映射",
+				Label:  "固定端口列表",
 				Icon:   "Server",
-				Badge:  fmt.Sprintf("%d/%d", len(st.Mappings), eq.PortQuota),
+				Badge:  fmt.Sprintf("%d/%d", mappedCount, slotTotal),
 				Blocks: portsBlocks,
 			},
 			{
@@ -313,15 +294,16 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 			"public_ip":       eq.PublicIP,
 			"internal_ip":     intIPDisplay,
 			"port_quota":      eq.PortQuota,
-			"port_used":       len(st.Mappings),
+			"slot_count":      slotTotal,
+			"mapped_count":    mappedCount,
 			"whitelist_quota": eq.WhitelistQuota,
 			"whitelist":       st.Whitelist,
-			"mappings":        st.Mappings,
+			"slots":           st.Slots,
 		},
 	}
 }
 
-func buildClientPortsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, eq EffectiveQuota, canMutate bool, createModal *sdk.ModalSpec, portDisabledReason string) []sdk.Block {
+func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, canMutate bool) []sdk.Block {
 	var blocks []sdk.Block
 	if st.SyncError != "" {
 		blocks = append(blocks, sdk.Block{
@@ -331,95 +313,130 @@ func buildClientPortsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, e
 			Text:  st.SyncError,
 		})
 	}
-	if len(st.Mappings) == 0 {
+	if len(st.Slots) == 0 {
 		blocks = append(blocks, sdk.Block{
 			Type:  "callout",
 			Tone:  "info",
-			Title: "尚未创建 NAT 端口映射",
-			Text:  fmt.Sprintf("当前套餐支持创建最多 %d 个公网映射（TCP / UDP / TCP+UDP 双协议均占 1 个端口配额）。点击右上角「新建端口映射」或下方按钮立即创建。", eq.PortQuota),
+			Title: "正在等待分配固定端口槽位",
+			Text:  "当前实例尚未生成固定外部端口，请联系管理员或在后台刷新触发配额初始化。",
 		})
-		if canMutate {
-			blocks = append(blocks, sdk.Block{
-				Type: "actions",
-				Buttons: []sdk.Button{
-					{
-						Label:  "立即创建第一个映射",
-						Action: "port_create",
-						Style:  "primary",
-						Modal:  createModal,
-					},
-					buildQuickPresetMenu(true, ""),
-				},
-			})
-		}
 		return blocks
 	}
 
-	rows := make([]sdk.Row, 0, len(st.Mappings))
-	for _, m := range st.Mappings {
-		statusText, statusTone := "白名单放行", "success"
-		if st.Suspended || st.StatusSuspendedHint(svc) {
-			statusText, statusTone = "已暂停冻结", "warning"
-		} else if cfg.RequireWhitelistBeforeOpen && len(st.Whitelist) == 0 {
-			statusText, statusTone = "入口锁定中", "warning"
+	blocks = append(blocks, sdk.Block{
+		Type:  "callout",
+		Tone:  "info",
+		Title: fmt.Sprintf("已为本机固定随机分配 %d 个公网入口端口（外网端口不可改）", len(st.Slots)),
+		Text:  "您可以在下方任意一行自由绑定、修改或停用对应的虚拟机内网端口及协议（TCP / UDP / TCP+UDP）。如需变更固定外网端口号，请联系管理员处理。",
+	})
+
+	rows := make([]sdk.Row, 0, len(st.Slots))
+	for i, s := range st.Slots {
+		slotTag := fmt.Sprintf("#%d", i+1)
+		extAddr := fmt.Sprintf("%s:%d", s.ExtIP, s.ExtPort)
+		extSub := "固定外部端口 · 不可修改"
+		if s.VIPGroup != "" {
+			extSub = s.VIPGroup + " · 固定不可改"
 		}
 
-		remarkText := m.Remark
-		if remarkText == "" {
-			remarkText = "—"
+		protoText, protoTone := "未配置", "neutral"
+		intAddr := "未绑定内网端口"
+		intTone := "neutral"
+		remarkText := "—"
+		statusText, statusTone := "待绑定", "neutral"
+
+		if s.Mapped {
+			protoText, protoTone = ProtocolLabel(s.Protocol), "info"
+			intAddr = fmt.Sprintf("%s:%d", s.IntIP, s.IntPort)
+			intTone = ""
+			remarkText = emptyFallback(s.Remark, "—")
+			statusText, statusTone = "白名单放行", "success"
+			if st.Suspended || st.StatusSuspendedHint(svc) {
+				statusText, statusTone = "已暂停冻结", "warning"
+			} else if cfg.RequireWhitelistBeforeOpen && len(st.Whitelist) == 0 {
+				statusText, statusTone = "入口锁定中", "warning"
+			}
 		}
-		extAddr := fmt.Sprintf("%s:%d", m.ExtIP, m.ExtPort)
-		intAddr := fmt.Sprintf("%s:%d", m.IntIP, m.IntPort)
 
 		var rowBtns []sdk.Button
+		if canMutate {
+			bindLabel := "配置内网端口"
+			bindStyle := "primary"
+			curProto := "tcp"
+			curIntPort := ""
+			if s.Mapped {
+				bindLabel = "改内网端口"
+				bindStyle = "secondary"
+				curProto = s.Protocol
+				curIntPort = strconv.Itoa(s.IntPort)
+			}
+			rowBtns = append(rowBtns, sdk.Button{
+				Label:  bindLabel,
+				Action: "slot_bind",
+				Style:  bindStyle,
+				Values: map[string]string{"slot_id": s.ID},
+				Modal: &sdk.ModalSpec{
+					Title:       fmt.Sprintf("设置内网映射 · 固定外网 %s", extAddr),
+					Description: "外网公网端口已固定不可变更，仅修改转发至虚拟机内部的目标端口、协议和备注。",
+					SubmitLabel: "保存并同步飞塔",
+					Fields: []sdk.FormField{
+						{
+							Key:      "protocol",
+							Label:    "传输协议",
+							Type:     "select",
+							Value:    curProto,
+							Required: true,
+							Options: []sdk.SelectOption{
+								{Value: "tcp", Label: "TCP（SSH / RDP / Web / 面板）"},
+								{Value: "udp", Label: "UDP（游戏 / 语音 / QUIC）"},
+								{Value: "tcp_udp", Label: "TCP + UDP 双协议（同时转发该端口）"},
+							},
+						},
+						{
+							Key:         "int_port",
+							Label:       "虚拟机内网目标端口",
+							Type:        "number",
+							Value:       curIntPort,
+							Placeholder: "例如 22、80、443、3389 (1–65535)",
+							Required:    true,
+						},
+						{
+							Key:         "remark",
+							Label:       "备注名称（可选）",
+							Type:        "text",
+							Value:       s.Remark,
+							Placeholder: "例如 SSH 管理、面板、业务端口",
+						},
+					},
+				},
+			})
+
+			rowBtns = append(rowBtns, buildSlotQuickFillMenu(s.ID))
+
+			if s.Mapped {
+				rowBtns = append(rowBtns, sdk.Button{
+					Label:   "停用",
+					Action:  "slot_unbind",
+					Style:   "danger",
+					Confirm: fmt.Sprintf("确认清空固定端口 %s 的内网转发？飞塔防火墙将移除该映射规则，但您的固定外网端口 %d 会继续保留。", extAddr, s.ExtPort),
+					Values:  map[string]string{"slot_id": s.ID},
+				})
+			}
+		}
+
 		rowBtns = append(rowBtns, sdk.Button{
 			Label:     "复制入口",
 			Action:    "copy",
 			CopyValue: extAddr,
 			Style:     "ghost",
 		})
-		if canMutate {
-			rowBtns = append(rowBtns, sdk.Button{
-				Label:  "编辑",
-				Action: "port_update",
-				Style:  "secondary",
-				Values: map[string]string{"mapping_id": m.ID},
-				Modal: &sdk.ModalSpec{
-					Title:       "修改映射目标 · " + extAddr,
-					Description: "公网入口地址和协议保持不变，可调整转发到的虚拟机内网端口及备注。",
-					SubmitLabel: "保存修改",
-					Fields: []sdk.FormField{
-						{
-							Key:      "int_port",
-							Label:    "虚拟机内网端口",
-							Type:     "number",
-							Value:    strconv.Itoa(m.IntPort),
-							Required: true,
-						},
-						{
-							Key:         "remark",
-							Label:       "备注名称",
-							Type:        "text",
-							Value:       m.Remark,
-							Placeholder: "例如 SSH 远程、面板端口",
-						},
-					},
-				},
-			})
-		}
-		rowBtns = append(rowBtns, sdk.Button{
-			Label:   "删除",
-			Action:  "port_delete",
-			Style:   "danger",
-			Confirm: fmt.Sprintf("确认删除公网映射 %s？删除后飞塔将立即回收端口 %d 并断开该端口会话。", extAddr, m.ExtPort),
-			Values:  map[string]string{"mapping_id": m.ID},
-		})
 
 		rows = append(rows, sdk.Row{
 			Cells: []sdk.Cell{
-				{Text: ProtocolLabel(m.Protocol), Tone: "info"},
-				{Text: extAddr, Mono: true, Sub: m.VIPGroup},
-				{Text: intAddr, Mono: true},
+				{Text: slotTag, Mono: true},
+				{Text: extAddr, Mono: true, Sub: extSub},
+				{Text: protoText, Tone: protoTone},
+				{Text: intAddr, Mono: s.Mapped, Tone: intTone},
 				{Text: remarkText},
 				{Text: statusText, Tone: statusTone},
 			},
@@ -429,28 +446,52 @@ func buildClientPortsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, e
 
 	blocks = append(blocks, sdk.Block{
 		Type:    "table",
-		Title:   "已开通端口映射列表",
-		Columns: []string{"协议", "公网入口", "内网目标", "备注", "状态"},
+		Title:   "固定外网端口分配清单",
+		Columns: []string{"槽位", "固定公网入口", "协议", "内网目标", "备注", "状态"},
 		Rows:    rows,
 	})
-	blocks = append(blocks, sdk.Block{
-		Type: "actions",
-		Text: "如遇虚拟机网络变更或怀疑防火墙规则不同步，可手动触发单机全量校验。",
-		Buttons: []sdk.Button{
-			{
-				Label:  "刷新",
-				Action: "refresh",
-				Values: map[string]string{"tab": "ports"},
-				Style:  "ghost",
+	if st.MappedCount() > 0 && canMutate {
+		blocks = append(blocks, sdk.Block{
+			Type: "actions",
+			Text: "若怀疑防火墙规则状态不一致，可手动对已启用的固定端口执行全量飞塔校对。",
+			Buttons: []sdk.Button{
+				{
+					Label:  "强制同步至飞塔",
+					Action: "svc_sync",
+					Style:  "secondary",
+				},
 			},
-			{
-				Label:  "强制同步至飞塔",
-				Action: "svc_sync",
-				Style:  "secondary",
-			},
-		},
-	})
+		})
+	}
 	return blocks
+}
+
+func buildSlotQuickFillMenu(slotID string) sdk.Button {
+	mk := func(label, desc, badge, proto, intPort, remark string) sdk.Button {
+		return sdk.Button{
+			Label:       label,
+			Description: desc,
+			Badge:       badge,
+			Action:      "slot_bind",
+			Values: map[string]string{
+				"slot_id":  slotID,
+				"protocol": proto,
+				"int_port": intPort,
+				"remark":   remark,
+			},
+		}
+	}
+	return sdk.Button{
+		Label:  "快捷填入",
+		Action: "quick_menu",
+		Style:  "ghost",
+		Menu: []sdk.Button{
+			mk("一键映射 SSH (22)", "将该固定端口立即绑定至内网 TCP 22", "TCP 22", "tcp", "22", "SSH 远程"),
+			mk("一键映射 RDP (3389)", "将该固定端口立即绑定至内网 TCP 3389", "TCP 3389", "tcp", "3389", "RDP 远程桌面"),
+			mk("一键映射 HTTP (80)", "将该固定端口立即绑定至内网 TCP 80", "TCP 80", "tcp", "80", "HTTP Web"),
+			mk("一键映射 HTTPS (443)", "将该固定端口立即绑定至内网 TCP 443", "TCP 443", "tcp", "443", "HTTPS Web"),
+		},
+	}
 }
 
 func buildClientWhitelistTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, eq EffectiveQuota, canMutate bool, wlDisabledReason string, addWLModal *sdk.ModalSpec) []sdk.Block {
@@ -460,14 +501,14 @@ func buildClientWhitelistTab(cfg *Settings, svc *sdk.Service, st *ServiceNATStat
 			Type:  "callout",
 			Tone:  "warning",
 			Title: "当前尚未设置任何来源 IP 白名单",
-			Text:  "为彻底杜绝空 src-filter 全公网放行风险，系统已在飞塔下发测试黑洞 192.0.2.1：所有外部 IP 目前均无法访问您的 NAT 映射端口。请点击下方添加您的真实公网 IPv4（单 IP，禁止 CIDR/范围）。",
+			Text:  "为彻底杜绝空 src-filter 全公网放行风险，系统已在飞塔下发测试黑洞 192.0.2.1：所有外部 IP 目前均无法访问您的 NAT 映射端口。请添加您的真实公网 IPv4（单 IP，禁止 CIDR/范围）。",
 		})
 	} else {
 		blocks = append(blocks, sdk.Block{
 			Type:  "callout",
 			Tone:  "success",
 			Title: fmt.Sprintf("白名单防护已激活（已配置 %d / %d 个公网 IP）", len(st.Whitelist), eq.WhitelistQuota),
-			Text:  "仅下方列表中的源 IPv4 可访问您的公网 NAT 映射端口；公网 IPv6 直连流量不经过 IPv4 NAT 白名单（受网络安全审计策略约束）。",
+			Text:  "仅下方列表中的源 IPv4 可访问您的已启用 NAT 端口；公网 IPv6 直连流量不经过 IPv4 NAT 白名单（受网络安全审计策略约束）。",
 		})
 	}
 
@@ -513,7 +554,7 @@ func buildClientWhitelistTab(cfg *Settings, svc *sdk.Service, st *ServiceNATStat
 			rows = append(rows, sdk.Row{
 				Cells: []sdk.Cell{
 					{Text: ip, Mono: true},
-					{Text: "全部已开通 NAT 映射", Tone: "neutral"},
+					{Text: "全部已启用 NAT 端口", Tone: "neutral"},
 					{Text: "已生效 /32", Tone: "success"},
 				},
 				Buttons: []sdk.Button{
@@ -549,6 +590,7 @@ func buildClientConnectTab(svc *sdk.Service, st *ServiceNATState, eq EffectiveQu
 	kvItems := []sdk.KV{
 		{Label: "NAT 公网入口 IPv4", Value: eq.PublicIP, Mono: true, Tone: "info"},
 		{Label: "虚拟机内网 IPv4", Value: intIPDisplay, Mono: true},
+		{Label: "固定分配端口数", Value: fmt.Sprintf("%d 个（已启用 %d 个）", len(st.Slots), st.MappedCount()), Tone: "success"},
 		{Label: "当前 NAT 档位", Value: eq.TierLabel, Tone: "success"},
 		{Label: "最近同步时间", Value: emptyFallback(st.LastSyncAt, "尚未同步")},
 	}
@@ -561,117 +603,58 @@ func buildClientConnectTab(svc *sdk.Service, st *ServiceNATState, eq EffectiveQu
 		Items: kvItems,
 	})
 
-	if len(st.Mappings) > 0 {
-		rows := make([]sdk.Row, 0, len(st.Mappings))
-		for _, m := range st.Mappings {
-			cmd := fmt.Sprintf("%s:%d", m.ExtIP, m.ExtPort)
-			kind := "自定义端口"
-			switch m.IntPort {
-			case 22:
-				cmd = fmt.Sprintf("ssh root@%s -p %d", m.ExtIP, m.ExtPort)
-				kind = "SSH 命令行"
-			case 3389:
-				cmd = fmt.Sprintf("%s:%d", m.ExtIP, m.ExtPort)
-				kind = "Windows RDP 地址"
-			case 80:
-				cmd = fmt.Sprintf("http://%s:%d", m.ExtIP, m.ExtPort)
-				kind = "HTTP 访问"
-			case 443:
-				cmd = fmt.Sprintf("https://%s:%d", m.ExtIP, m.ExtPort)
-				kind = "HTTPS 访问"
-			}
-			rows = append(rows, sdk.Row{
-				Cells: []sdk.Cell{
-					{Text: kind, Tone: "info"},
-					{Text: cmd, Mono: true, Sub: m.Remark},
-				},
-				Buttons: []sdk.Button{
-					{
-						Label:     "一键复制",
-						Action:    "copy",
-						CopyValue: cmd,
-						Style:     "secondary",
-					},
-				},
-			})
+	var mappedRows []sdk.Row
+	for _, s := range st.Slots {
+		if !s.Mapped {
+			continue
 		}
+		cmd := fmt.Sprintf("%s:%d", s.ExtIP, s.ExtPort)
+		kind := "自定义端口"
+		switch s.IntPort {
+		case 22:
+			cmd = fmt.Sprintf("ssh root@%s -p %d", s.ExtIP, s.ExtPort)
+			kind = "SSH 命令行"
+		case 3389:
+			cmd = fmt.Sprintf("%s:%d", s.ExtIP, s.ExtPort)
+			kind = "Windows RDP 地址"
+		case 80:
+			cmd = fmt.Sprintf("http://%s:%d", s.ExtIP, s.ExtPort)
+			kind = "HTTP 访问"
+		case 443:
+			cmd = fmt.Sprintf("https://%s:%d", s.ExtIP, s.ExtPort)
+			kind = "HTTPS 访问"
+		}
+		mappedRows = append(mappedRows, sdk.Row{
+			Cells: []sdk.Cell{
+				{Text: kind, Tone: "info"},
+				{Text: cmd, Mono: true, Sub: s.Remark},
+			},
+			Buttons: []sdk.Button{
+				{
+					Label:     "一键复制",
+					Action:    "copy",
+					CopyValue: cmd,
+					Style:     "secondary",
+				},
+			},
+		})
+	}
+	if len(mappedRows) > 0 {
 		blocks = append(blocks, sdk.Block{
 			Type:    "table",
-			Title:   "常用连接方式速查",
+			Title:   "已启用端口连接方式速查",
 			Columns: []string{"用途", "连接命令 / 地址"},
-			Rows:    rows,
+			Rows:    mappedRows,
 		})
 	}
 
 	blocks = append(blocks, sdk.Block{
 		Type:  "callout",
 		Tone:  "info",
-		Title: "安全与合规提示",
-		Text:  "1. 每次修改白名单均会秒级同步至您名下的全部 FortiGate NAT VIP，支持实时增删。\n2. 仅允许填写单个公网 IPv4（例如家用宽带或办公出口公网 IP），不支持 0.0.0.0/0 或网段。\n3. 虚拟机出站访问受数据中心防火墙合规策略审计保护。",
+		Title: "固定端口与安全说明",
+		Text:  "1. 套餐配额内的外部公网端口由系统在开服时从端口池随机固定分配，仅管理员可修改外部端口。\n2. 您可随时对已分配的固定端口修改虚拟机内网目标端口或更换协议，无需联系客服。\n3. 白名单仅支持单个公网 IPv4（例如 114.80.12.34），禁止填写 0.0.0.0/0 或网段。",
 	})
 	return blocks
-}
-
-func buildCreateMappingModal(cfg *Settings, eq EffectiveQuota, staff bool) *sdk.ModalSpec {
-	fields := []sdk.FormField{
-		{
-			Key:      "protocol",
-			Label:    "传输协议",
-			Type:     "select",
-			Value:    "tcp",
-			Required: true,
-			Options: []sdk.SelectOption{
-				{Value: "tcp", Label: "TCP（SSH / RDP / Web / 面板）"},
-				{Value: "udp", Label: "UDP（游戏 / 语音 / QUIC）"},
-				{Value: "tcp_udp", Label: "TCP + UDP 双协议（共占 1 个端口配额）"},
-			},
-		},
-		{
-			Key:         "int_port",
-			Label:       "虚拟机内网目标端口",
-			Type:        "number",
-			Placeholder: "例如 22、80、443、3389 或自定义端口 (1–65535)",
-			Required:    true,
-		},
-	}
-
-	if staff || cfg.AllowCustomExtPort {
-		fields = append(fields,
-			sdk.FormField{
-				Key:      "port_mode",
-				Label:    "公网端口分配方式",
-				Type:     "select",
-				Value:    "auto",
-				Required: true,
-				Options: []sdk.SelectOption{
-					{Value: "auto", Label: "系统自动随机分配空闲公网端口（推荐）"},
-					{Value: "custom", Label: fmt.Sprintf("手动指定公网端口 (%d–%d)", cfg.PortMin, cfg.PortMax)},
-				},
-			},
-			sdk.FormField{
-				Key:         "ext_port",
-				Label:       "指定公网端口号",
-				Type:        "number",
-				Placeholder: fmt.Sprintf("填写 %d–%d 之间未被占用的端口", cfg.PortMin, cfg.PortMax),
-				Help:        "避开系统保留端口（22/80/443/3389/8006/8964 等）；若已被占用系统会提示更换。",
-				DependsOn:   &sdk.FieldDependency{Field: "port_mode", Equals: "custom"},
-			},
-		)
-	}
-
-	fields = append(fields, sdk.FormField{
-		Key:         "remark",
-		Label:       "映射备注（可选）",
-		Type:        "text",
-		Placeholder: "例如 SSH 管理、Minecraft、面板后端",
-	})
-
-	return &sdk.ModalSpec{
-		Title:       "新建 NAT 公网端口映射",
-		Description: fmt.Sprintf("入口 IP：%s。添加后将自动绑定至您的源 IP 白名单策略。", eq.PublicIP),
-		SubmitLabel: "确认开通映射",
-		Fields:      fields,
-	}
 }
 
 func buildAddWhitelistModal(eq EffectiveQuota, currentCount int) *sdk.ModalSpec {
@@ -688,64 +671,6 @@ func buildAddWhitelistModal(eq EffectiveQuota, currentCount int) *sdk.ModalSpec 
 				Help:        "严格校验单个公网 IPv4：禁止填写 0.0.0.0/0、CIDR (/24)、IP 范围、私网 IP (192.168.x/10.x) 或 CGNAT (100.64.x)。",
 				Required:    true,
 			},
-		},
-	}
-}
-
-func buildQuickPresetMenu(enabled bool, disabledReason string) sdk.Button {
-	mk := func(label, desc, badge, proto, intPort, remark string) sdk.Button {
-		return sdk.Button{
-			Label:          label,
-			Description:    desc,
-			Badge:          badge,
-			Action:         "port_create",
-			Disabled:       !enabled,
-			DisabledReason: disabledReason,
-			Modal: &sdk.ModalSpec{
-				Title:       "快捷映射 · " + label,
-				Description: "系统将自动挑选一个空闲公网端口并转发至本机 " + badge + "。",
-				SubmitLabel: "立即开通",
-				Fields: []sdk.FormField{
-					{
-						Key:   "protocol",
-						Label: "协议",
-						Type:  "select",
-						Value: proto,
-						Options: []sdk.SelectOption{
-							{Value: "tcp", Label: "TCP"},
-							{Value: "udp", Label: "UDP"},
-							{Value: "tcp_udp", Label: "TCP+UDP"},
-						},
-					},
-					{
-						Key:      "int_port",
-						Label:    "内网端口",
-						Type:     "number",
-						Value:    intPort,
-						Required: true,
-					},
-					{
-						Key:   "remark",
-						Label: "备注",
-						Type:  "text",
-						Value: remark,
-					},
-				},
-			},
-			Values: map[string]string{"port_mode": "auto"},
-		}
-	}
-	return sdk.Button{
-		Label:          "快捷映射",
-		Action:         "quick_menu",
-		Style:          "secondary",
-		Disabled:       !enabled,
-		DisabledReason: disabledReason,
-		Menu: []sdk.Button{
-			mk("SSH 远程登录", "映射 Linux SSH 默认 22 端口", "TCP 22", "tcp", "22", "SSH 远程"),
-			mk("Windows 远程桌面", "映射 RDP 3389 端口", "TCP 3389", "tcp", "3389", "RDP 桌面"),
-			mk("HTTP Web 服务", "映射内网 80 端口（非标公网端口）", "TCP 80", "tcp", "80", "HTTP Web"),
-			mk("HTTPS Web 服务", "映射内网 443 端口", "TCP 443", "tcp", "443", "HTTPS Web"),
 		},
 	}
 }
