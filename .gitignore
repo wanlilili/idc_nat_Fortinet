@@ -1,0 +1,18 @@
+# Compiled host test/native binaries
+*.exe
+*.test
+*.out
+
+# Local secrets / temporary scratch
+.env
+.env.*
+*.key
+*.pem
+*.crt
+*.csr
+*.srl
+/tmp/
+
+# Keep compiled wasm rebuildable, track release zip in dist/
+plugin.wasm
+plugin.wasm.*

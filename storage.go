@@ -1,0 +1,414 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	kvSvcPrefix    = "svc:"
+	kvPortPrefix   = "port:"
+	kvKeyPlanTiers = "cfg:plan_tiers"
+	kvKeyIPPools   = "cfg:ip_pools"
+	kvKeyHealth    = "obs:health"
+	kvKeyAuditLog  = "obs:audit"
+	kvKeySyncCache = "obs:reconcile"
+)
+
+// QuotaOverride lets staff override a single VM's quotas or pinned public NAT IP.
+type QuotaOverride struct {
+	Disabled       bool   `json:"disabled,omitempty"`
+	PortQuota      int    `json:"port_quota"`
+	WhitelistQuota int    `json:"whitelist_quota"`
+	PublicIP       string `json:"public_ip,omitempty"`
+	UpdatedBy      string `json:"updated_by,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+}
+
+// PlanTierRule binds a billing Plan ID to a specific NAT tier in Admin Workbench.
+type PlanTierRule struct {
+	PlanID         string `json:"plan_id"`
+	PlanName       string `json:"plan_name,omitempty"`
+	PortQuota      int    `json:"port_quota"`
+	WhitelistQuota int    `json:"whitelist_quota"`
+	PublicIP       string `json:"public_ip,omitempty"`
+	Label          string `json:"label,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
+}
+
+// PublicIPPool represents one configurable public IPv4 NAT ingress IP on FortiGate.
+type PublicIPPool struct {
+	IP           string `json:"ip"`
+	ExtInterface string `json:"ext_interface"`
+	VIPGrpPrefix string `json:"vipgrp_prefix"`
+	PolicyID     int    `json:"policy_id"`
+	Enabled      bool   `json:"enabled"`
+	Note         string `json:"note,omitempty"`
+}
+
+// PortMappingRecord stores one logical NAT rule for a VM (tcp, udp, or tcp_udp).
+type PortMappingRecord struct {
+	ID        string   `json:"id"`
+	Protocol  string   `json:"protocol"` // tcp, udp, tcp_udp
+	ExtIP     string   `json:"ext_ip"`
+	ExtPort   int      `json:"ext_port"`
+	IntIP     string   `json:"int_ip"`
+	IntPort   int      `json:"int_port"`
+	VIPNames  []string `json:"vip_names"`
+	VIPGroup  string   `json:"vip_group"`
+	Remark    string   `json:"remark,omitempty"`
+	CreatedAt string   `json:"created_at"`
+}
+
+// ServiceNATState stores a VM's complete NAT state in KV under key `svc:<service_id>`.
+type ServiceNATState struct {
+	ServiceID  string              `json:"service_id"`
+	Hostname   string              `json:"hostname,omitempty"`
+	VMID       int32               `json:"vmid,omitempty"`
+	UserID     string              `json:"user_id,omitempty"`
+	UserEmail  string              `json:"user_email,omitempty"`
+	PlanID     string              `json:"plan_id,omitempty"`
+	PlanName   string              `json:"plan_name,omitempty"`
+	InternalIP string              `json:"internal_ip,omitempty"`
+	PublicIP   string              `json:"public_ip,omitempty"`
+	Suspended  bool                `json:"suspended,omitempty"`
+	Whitelist  []string            `json:"whitelist,omitempty"`
+	Mappings   []PortMappingRecord `json:"mappings,omitempty"`
+	Override   *QuotaOverride      `json:"override,omitempty"`
+	LastSyncAt string              `json:"last_sync_at,omitempty"`
+	LastSyncOK bool                `json:"last_sync_ok,omitempty"`
+	SyncError  string              `json:"sync_error,omitempty"`
+}
+
+// PortLeaseRecord occupies `port:<extIP>:<extPort>` for O(1) cross-tenant uniqueness checks.
+type PortLeaseRecord struct {
+	ServiceID string   `json:"service_id"`
+	Hostname  string   `json:"hostname,omitempty"`
+	MappingID string   `json:"mapping_id"`
+	Protocol  string   `json:"protocol"`
+	ExtIP     string   `json:"ext_ip"`
+	ExtPort   int      `json:"ext_port"`
+	IntIP     string   `json:"int_ip"`
+	IntPort   int      `json:"int_port"`
+	VIPNames  []string `json:"vip_names"`
+	VIPGroup  string   `json:"vip_group"`
+	CreatedAt string   `json:"created_at"`
+}
+
+// FortiHealthSnapshot caches the latest FortiGate connectivity & capacity probe.
+type FortiHealthSnapshot struct {
+	CheckedAt       string   `json:"checked_at"`
+	OK              bool     `json:"ok"`
+	Hostname        string   `json:"hostname,omitempty"`
+	Version         string   `json:"version,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	TotalVIPs       int      `json:"total_vips"`
+	ManagedVIPs     int      `json:"managed_vips"`
+	BucketSummaries []string `json:"bucket_summaries,omitempty"`
+	Error           string   `json:"error,omitempty"`
+}
+
+// AuditLogItem stores recent plugin actions for the admin audit ledger.
+type AuditLogItem struct {
+	Time      string `json:"time"`
+	Actor     string `json:"actor"`
+	ServiceID string `json:"service_id,omitempty"`
+	Hostname  string `json:"hostname,omitempty"`
+	Action    string `json:"action"`
+	Detail    string `json:"detail"`
+	Tone      string `json:"tone"`
+}
+
+// ReconcileReport caches the latest drift check between KV and FortiGate CMDB.
+type ReconcileReport struct {
+	ScannedAt    string           `json:"scanned_at"`
+	OrphanVIPs   []OrphanVIPItem  `json:"orphan_vips,omitempty"`
+	MissingVIPs  []MissingVIPItem `json:"missing_vips,omitempty"`
+	MatchedCount int              `json:"matched_count"`
+	Error        string           `json:"error,omitempty"`
+}
+
+type OrphanVIPItem struct {
+	Name    string `json:"name"`
+	ExtIP   string `json:"ext_ip"`
+	ExtPort string `json:"ext_port"`
+	IntIP   string `json:"int_ip"`
+	IntPort string `json:"int_port"`
+	Proto   string `json:"proto"`
+}
+
+type MissingVIPItem struct {
+	ServiceID string `json:"service_id"`
+	Hostname  string `json:"hostname"`
+	VIPName   string `json:"vip_name"`
+	ExtPort   int    `json:"ext_port"`
+	IntPort   int    `json:"int_port"`
+	Protocol  string `json:"protocol"`
+}
+
+func svcKVKey(serviceID string) string { return kvSvcPrefix + serviceID }
+
+func portKVKey(extIP string, extPort int) string {
+	return fmt.Sprintf("%s%s:%d", kvPortPrefix, extIP, extPort)
+}
+
+func loadServiceState(serviceID string) (*ServiceNATState, bool, error) {
+	raw, found, err := host.KVGet(svcKVKey(serviceID))
+	if err != nil || !found {
+		return &ServiceNATState{ServiceID: serviceID}, false, err
+	}
+	var st ServiceNATState
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return nil, true, fmt.Errorf("解析服务 NAT 状态失败: %w", err)
+	}
+	if st.ServiceID == "" {
+		st.ServiceID = serviceID
+	}
+	sort.Slice(st.Mappings, func(i, j int) bool {
+		if st.Mappings[i].ExtIP == st.Mappings[j].ExtIP {
+			return st.Mappings[i].ExtPort < st.Mappings[j].ExtPort
+		}
+		return st.Mappings[i].ExtIP < st.Mappings[j].ExtIP
+	})
+	return &st, true, nil
+}
+
+func saveServiceState(st *ServiceNATState) error {
+	if len(st.Mappings) == 0 && len(st.Whitelist) == 0 && !st.Suspended && st.Override == nil {
+		// Keep empty record clean or delete? Retaining metadata-less empty records avoids bloat on delete.
+		return host.KVDelete(svcKVKey(st.ServiceID))
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return host.KVSet(svcKVKey(st.ServiceID), string(data))
+}
+
+func loadAllServiceStates() ([]*ServiceNATState, error) {
+	keys, err := host.KVList(kvSvcPrefix)
+	if err != nil || len(keys) == 0 {
+		return nil, err
+	}
+	vals, err := host.KVBatchGet(keys)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*ServiceNATState, 0, len(keys))
+	for _, k := range keys {
+		raw, ok := vals[k]
+		if !ok || raw == "" {
+			continue
+		}
+		var st ServiceNATState
+		if json.Unmarshal([]byte(raw), &st) == nil {
+			out = append(out, &st)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Hostname == out[j].Hostname {
+			return out[i].ServiceID < out[j].ServiceID
+		}
+		return out[i].Hostname < out[j].Hostname
+	})
+	return out, nil
+}
+
+func loadUsedPorts(extIP string) (map[int]bool, error) {
+	prefix := fmt.Sprintf("%s%s:", kvPortPrefix, extIP)
+	keys, err := host.KVList(prefix)
+	if err != nil {
+		return nil, err
+	}
+	used := make(map[int]bool, len(keys))
+	for _, k := range keys {
+		pStr := strings.TrimPrefix(k, prefix)
+		if p, err := strconv.Atoi(pStr); err == nil && p > 0 {
+			used[p] = true
+		}
+	}
+	return used, nil
+}
+
+func loadPortLease(extIP string, extPort int) (*PortLeaseRecord, bool, error) {
+	raw, found, err := host.KVGet(portKVKey(extIP, extPort))
+	if err != nil || !found {
+		return nil, false, err
+	}
+	var rec PortLeaseRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return nil, true, err
+	}
+	return &rec, true, nil
+}
+
+func savePortLease(rec *PortLeaseRecord) error {
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return host.KVSet(portKVKey(rec.ExtIP, rec.ExtPort), string(b))
+}
+
+func loadPlanTiers() map[string]PlanTierRule {
+	out := map[string]PlanTierRule{}
+	raw, ok, err := host.KVGet(kvKeyPlanTiers)
+	if err != nil || !ok || raw == "" {
+		return out
+	}
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func savePlanTiers(m map[string]PlanTierRule) error {
+	if len(m) == 0 {
+		return host.KVDelete(kvKeyPlanTiers)
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return host.KVSet(kvKeyPlanTiers, string(b))
+}
+
+func loadIPPools(cfg *Settings) []PublicIPPool {
+	var pools []PublicIPPool
+	if raw, ok, err := host.KVGet(kvKeyIPPools); err == nil && ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &pools)
+	}
+	// Ensure default configured nat_public_ip always appears at index 0.
+	foundPrimary := false
+	for i := range pools {
+		if pools[i].IP == cfg.NATPublicIP {
+			foundPrimary = true
+			if pools[i].ExtInterface == "" {
+				pools[i].ExtInterface = cfg.ExtInterface
+			}
+			if pools[i].VIPGrpPrefix == "" {
+				pools[i].VIPGrpPrefix = cfg.VIPGrpPrefix
+			}
+			if pools[i].PolicyID <= 0 {
+				pools[i].PolicyID = cfg.InboundPolicyID
+			}
+			break
+		}
+	}
+	if !foundPrimary && cfg.NATPublicIP != "" {
+		primary := PublicIPPool{
+			IP:           cfg.NATPublicIP,
+			ExtInterface: cfg.ExtInterface,
+			VIPGrpPrefix: cfg.VIPGrpPrefix,
+			PolicyID:     cfg.InboundPolicyID,
+			Enabled:      true,
+			Note:         "插件主配置默认入口",
+		}
+		pools = append([]PublicIPPool{primary}, pools...)
+	}
+	return pools
+}
+
+func saveIPPools(pools []PublicIPPool) error {
+	b, err := json.Marshal(pools)
+	if err != nil {
+		return err
+	}
+	return host.KVSet(kvKeyIPPools, string(b))
+}
+
+func loadHealthSnapshot() *FortiHealthSnapshot {
+	raw, ok, err := host.KVGet(kvKeyHealth)
+	if err != nil || !ok || raw == "" {
+		return nil
+	}
+	var s FortiHealthSnapshot
+	if json.Unmarshal([]byte(raw), &s) != nil {
+		return nil
+	}
+	return &s
+}
+
+func saveHealthSnapshot(s *FortiHealthSnapshot) {
+	if s == nil {
+		return
+	}
+	if b, err := json.Marshal(s); err == nil {
+		_ = host.KVSet(kvKeyHealth, string(b))
+	}
+}
+
+func clearHealthSnapshot() {
+	_ = host.KVDelete(kvKeyHealth)
+}
+
+func loadAuditLogs() []AuditLogItem {
+	raw, ok, err := host.KVGet(kvKeyAuditLog)
+	if err != nil || !ok || raw == "" {
+		return nil
+	}
+	var items []AuditLogItem
+	_ = json.Unmarshal([]byte(raw), &items)
+	return items
+}
+
+func appendAuditLog(actor, serviceID, hostname, action, detail, tone string) {
+	items := loadAuditLogs()
+	entry := AuditLogItem{
+		Time:      nowUTC().Format("2006-01-02 15:04:05 UTC"),
+		Actor:     actor,
+		ServiceID: serviceID,
+		Hostname:  hostname,
+		Action:    action,
+		Detail:    SanitizeRemark(detail),
+		Tone:      tone,
+	}
+	if entry.Detail == "" {
+		entry.Detail = detail
+	}
+	items = append([]AuditLogItem{entry}, items...)
+	if len(items) > 50 {
+		items = items[:50]
+	}
+	if b, err := json.Marshal(items); err == nil {
+		_ = host.KVSet(kvKeyAuditLog, string(b))
+	}
+}
+
+func loadReconcileReport() *ReconcileReport {
+	raw, ok, err := host.KVGet(kvKeySyncCache)
+	if err != nil || !ok || raw == "" {
+		return nil
+	}
+	var r ReconcileReport
+	if json.Unmarshal([]byte(raw), &r) != nil {
+		return nil
+	}
+	return &r
+}
+
+func saveReconcileReport(r *ReconcileReport) {
+	if r == nil {
+		return
+	}
+	if b, err := json.Marshal(r); err == nil {
+		_ = host.KVSet(kvKeySyncCache, string(b))
+	}
+}
+
+func withPoolLock(extIP string, fn func() error) error {
+	lockKey := "nat_pool:" + extIP
+	acq, tok, err := host.LockAcquire(lockKey, 30)
+	if err != nil {
+		return fmt.Errorf("获取端口池分布式锁失败: %w", err)
+	}
+	if !acq {
+		return errors.New("当前端口池并发操作繁忙，请 2 秒后重试")
+	}
+	defer func() {
+		_ = host.LockRelease(lockKey, tok)
+	}()
+	return fn()
+}
