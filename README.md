@@ -1,4 +1,4 @@
-# NAT 端口映射与域名合规审计插件 (`idc_nat_fortinet` v1.5.0)
+# NAT 端口映射与域名合规审计插件 (`idc_nat_fortinet` v1.6.0)
 
 为 `idc-Billing` 计费与虚拟化平台打造的 FortiGate REST API 插件，提供固定公网 NAT 端口自动分配、源 IP 白名单控制、多区域网关调度以及明文 DNS + HTTPS SNI 双源域名合规审计告警能力。
 
@@ -21,7 +21,7 @@
 
 ## 快速上线
 
-1. 上传 Release 产物 [`dist/idc_nat_fortinet-v1.5.0.zip`](dist/idc_nat_fortinet-v1.5.0.zip) 并启用插件（注意新增 L2 权限 `notify.send`，覆盖升级时请在后台重新确认授权）。
+1. 上传 Release 产物 [`dist/idc_nat_fortinet-v1.6.0.zip`](dist/idc_nat_fortinet-v1.6.0.zip) 并启用插件（注意新增 L2 权限 `notify.send`，覆盖升级时请在后台重新确认授权）。
 2. 在插件「设置」中填入网关管理地址、接口访问令牌与信任根证书，按需填写可选的外部告警推送地址后保存。
 3. 进入插件「域名审计」页签，点击「绑定当前账号接收通知」并发送测试通知完成闭环验证。
 4. 若存在自签名 IP 证书需求，可执行 `scripts/setup-fortigate-tls.ps1` 或 `scripts/setup-fortigate-tls.sh` 生成含 IP SAN 的证书并激活。
@@ -32,4 +32,4 @@
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-产物输出至 `dist/idc_nat_fortinet-v1.5.0.zip`。
+产物输出至 `dist/idc_nat_fortinet-v1.6.0.zip`。

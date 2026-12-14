@@ -317,6 +317,23 @@ func EnsureServiceSlots(cfg *Settings, svc *sdk.Service, actorLabel string) (int
 	return len(addedPorts), nil
 }
 
+func resolveBindPreset(preset string) (proto string, intPort int, remark string, matched bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(preset)) {
+	case "", "custom":
+		return "", 0, "", false, nil
+	case "ssh":
+		return "tcp", 22, "SSH 远程", true, nil
+	case "rdp":
+		return "tcp", 3389, "远程桌面", true, nil
+	case "http":
+		return "tcp", 80, "Web HTTP", true, nil
+	case "https":
+		return "tcp", 443, "Web HTTPS", true, nil
+	default:
+		return "", 0, "", false, errors.New("无效的快捷端口预设类型")
+	}
+}
+
 // BindSlot configures or updates the internal mapping target (protocol, int_port, remark)
 // on an existing fixed external port slot. External IP & external port are NEVER mutated here.
 func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff bool, input map[string]string) (*PortSlot, error) {
@@ -334,15 +351,29 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	if slotID == "" {
 		return nil, errors.New("缺少端口槽位 ID")
 	}
-	proto, err := ValidateProtocol(TrimInput(input, "protocol"))
+	remark := SanitizeRemark(TrimInput(input, "remark"))
+	var proto string
+	var intPort int
+	pProto, pPort, pRemark, isPreset, err := resolveBindPreset(TrimInput(input, "preset"))
 	if err != nil {
 		return nil, err
 	}
-	intPort, err := strconv.Atoi(TrimInput(input, "int_port"))
-	if err != nil || intPort < 1 || intPort > 65535 {
-		return nil, errors.New("内网目标端口必须是 1–65535 的整数")
+	if isPreset {
+		proto = pProto
+		intPort = pPort
+		if remark == "" {
+			remark = pRemark
+		}
+	} else {
+		proto, err = ValidateProtocol(TrimInput(input, "protocol"))
+		if err != nil {
+			return nil, err
+		}
+		intPort, err = strconv.Atoi(TrimInput(input, "int_port"))
+		if err != nil || intPort < 1 || intPort > 65535 {
+			return nil, errors.New("内网目标端口必须是 1–65535 的整数")
+		}
 	}
-	remark := SanitizeRemark(TrimInput(input, "remark"))
 
 	st0, found, err := loadServiceState(svc.ID)
 	if err != nil || !found {

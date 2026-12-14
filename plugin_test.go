@@ -628,11 +628,11 @@ func TestManifestJSONStrict(t *testing.T) {
 	if err := dec.Decode(&m); err != nil {
 		t.Fatalf("plugin.json failed strict decoding: %v", err)
 	}
-	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.5.0" {
+	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.6.0" {
 		t.Fatalf("unexpected id/abi/version: %+v", m)
 	}
 	if len(m.Config) != 9 {
-		t.Fatalf("expected v1.5.0 manifest with 9 config fields, got %d", len(m.Config))
+		t.Fatalf("expected v1.6.0 manifest with 9 config fields, got %d", len(m.Config))
 	}
 	hasExtraURLs := false
 	hasAuditWebhook := false
@@ -1874,6 +1874,33 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 	})
 
 	// 1. Check Client Panel UI Hygiene (populated + empty whitelist states).
+	assertNoTableMenusAndNoDupUnconfigured := func(t *testing.T, resp *sdk.Response) {
+		t.Helper()
+		var walk func(blocks []sdk.Block)
+		walk = func(blocks []sdk.Block) {
+			for _, blk := range blocks {
+				if blk.Type == "table" {
+					for ri, r := range blk.Rows {
+						for _, btn := range r.Buttons {
+							if len(btn.Menu) > 0 {
+								t.Fatalf("table %q row %d button %q must not embed Menu dropdown (clipped by host overflow-auto)", blk.Title, ri, btn.Label)
+							}
+						}
+						for ci := 0; ci < len(r.Cells)-1; ci++ {
+							if strings.TrimSpace(r.Cells[ci].Text) == "未配置" && strings.TrimSpace(r.Cells[ci+1].Text) == "未配置" {
+								t.Fatalf("table %q row %d duplicates 未配置 across adjacent cells", blk.Title, ri)
+							}
+						}
+					}
+				}
+				for _, tab := range blk.Tabs {
+					walk(tab.Blocks)
+				}
+			}
+		}
+		walk(resp.Blocks)
+	}
+
 	clientForbidden := []string{"飞塔", "防御网关", "vipgrp", "192.0.2.1", "src-filter", "mappedip", "审计策略", "固定不可改"}
 	for _, tab := range []string{"ports", "whitelist", "connect"} {
 		cliResp := handle(&sdk.Request{
@@ -1881,6 +1908,7 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 			Service: svcStd, Config: cfgMap, Input: map[string]string{"tab": tab},
 		})
 		assertUIContract(t, cliResp)
+		assertNoTableMenusAndNoDupUnconfigured(t, cliResp)
 		for _, s := range collectUIStrings(cliResp) {
 			for _, bad := range clientForbidden {
 				if strings.Contains(s, bad) {
@@ -1904,8 +1932,8 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 				t.Fatalf("client port table must stay compact (<= 3 columns), got %+v", portTbl)
 			}
 			for _, r := range portTbl.Rows {
-				if len(r.Buttons) > 2 {
-					t.Fatalf("client port row must stay compact (<= 2 buttons), got %d", len(r.Buttons))
+				if len(r.Buttons) > 3 {
+					t.Fatalf("client port row must stay compact (<= 3 buttons), got %d", len(r.Buttons))
 				}
 			}
 		}
@@ -1943,6 +1971,7 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 			Config: cfgMap, Input: map[string]string{"tab": tab},
 		})
 		assertUIContract(t, r)
+		assertNoTableMenusAndNoDupUnconfigured(t, r)
 		for _, s := range collectUIStrings(r) {
 			if strings.ContainsAny(s, "()（）") {
 				t.Fatalf("admin tab %q contains disallowed parentheses in %q", tab, s)
@@ -1950,12 +1979,13 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 		}
 	}
 
-	// 3. Check Admin Service Panel zero parentheses & compact slot table (<= 4 columns, <= 2 row buttons).
+	// 3. Check Admin Service Panel zero parentheses & compact slot table (<= 4 columns, <= 3 row buttons, zero table menus).
 	admSvc := handle(&sdk.Request{
 		Kind: sdk.KindAdminServicePanel, Service: svcStd, Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
 		Config: cfgMap,
 	})
 	assertUIContract(t, admSvc)
+	assertNoTableMenusAndNoDupUnconfigured(t, admSvc)
 	for _, s := range collectUIStrings(admSvc) {
 		if strings.ContainsAny(s, "()（）") {
 			t.Fatalf("admin service panel contains disallowed parentheses in %q", s)
@@ -1975,8 +2005,8 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 		t.Fatalf("admin service slot table must stay compact (<= 4 columns), got %+v", slotTbl)
 	}
 	for _, r := range slotTbl.Rows {
-		if len(r.Buttons) > 2 {
-			t.Fatalf("admin service slot row must stay compact (<= 2 buttons), got %d", len(r.Buttons))
+		if len(r.Buttons) > 3 {
+			t.Fatalf("admin service slot row must stay compact (<= 3 buttons), got %d", len(r.Buttons))
 		}
 	}
 }
@@ -2473,19 +2503,19 @@ func TestClient_ComplianceAgreement_CustomCopy_And_Enforcement(t *testing.T) {
 	slot0 := st0.Slots[0]
 	slot1 := st0.Slots[1]
 
-	// Helper to locate bind & quick-fill modal fields on ports tab.
-	inspectClientModals := func(targetSvc *sdk.Service) (bindBtn sdk.Button, quickMenu []sdk.Button) {
+	// Helper to inspect client row buttons and slot_bind modal on ports tab (zero clipped table menus!).
+	inspectClientModals := func(targetSvc *sdk.Service) (bindBtn sdk.Button, rowBtns []sdk.Button) {
 		resp := handle(&sdk.Request{
 			Kind: sdk.KindClientPanel, Actor: sdk.Actor{Type: "customer", ID: "u-1"},
 			Service: targetSvc, Config: cfg, Input: map[string]string{"tab": "ports"},
 		})
 		assertUIContract(t, resp)
 		row := resp.Blocks[1].Tabs[0].Blocks[0].Rows[0]
-		return row.Buttons[0], row.Buttons[1].Menu
+		return row.Buttons[0], row.Buttons
 	}
 
-	// 1. Default every_bind mode: BOTH bind modal and all 4 quick-fill presets carry required agree_compliance select.
-	bindBtn, menu := inspectClientModals(svc)
+	// 1. Default every_bind mode: bind modal uses native checkbox (multiselect with 1 "true" option), preset field + DependsOn, zero Menu in row buttons.
+	bindBtn, rowBtns := inspectClientModals(svc)
 	findField := func(fields []sdk.FormField, key string) *sdk.FormField {
 		for i := range fields {
 			if fields[i].Key == key {
@@ -2494,55 +2524,66 @@ func TestClient_ComplianceAgreement_CustomCopy_And_Enforcement(t *testing.T) {
 		}
 		return nil
 	}
+	for _, btn := range rowBtns {
+		if len(btn.Menu) > 0 {
+			t.Fatalf("client row button %q must not contain Menu dropdown", btn.Label)
+		}
+	}
 	cf := findField(bindBtn.Modal.Fields, "agree_compliance")
-	if cf == nil || cf.Type != "select" || !cf.Required || cf.Value != "" {
-		t.Fatalf("expected required select agree_compliance with empty default on bind modal, got %+v", cf)
+	if cf == nil || cf.Type != "multiselect" || !cf.Required || cf.Value != "" || len(cf.Options) != 1 || cf.Options[0].Value != "true" {
+		t.Fatalf("expected required single-option multiselect checkbox agree_compliance, got %+v", cf)
+	}
+	pf := findField(bindBtn.Modal.Fields, "preset")
+	if pf == nil || pf.Type != "select" || len(pf.Options) != 5 {
+		t.Fatalf("expected preset field with 5 options in client bind modal, got %+v", pf)
+	}
+	protoF := findField(bindBtn.Modal.Fields, "protocol")
+	portF := findField(bindBtn.Modal.Fields, "int_port")
+	if protoF == nil || protoF.DependsOn == nil || protoF.DependsOn.Field != "preset" || protoF.DependsOn.Equals != "custom" ||
+		portF == nil || portF.DependsOn == nil || portF.DependsOn.Field != "preset" || portF.DependsOn.Equals != "custom" {
+		t.Fatalf("expected protocol & int_port to depend on preset=custom, got proto=%+v port=%+v", protoF, portF)
 	}
 	if !strings.Contains(bindBtn.Modal.Description, "端口映射合规使用承诺书") {
 		t.Fatalf("expected default compliance title inside bind modal description: %q", bindBtn.Modal.Description)
 	}
-	quickCount := 0
-	for _, item := range menu {
-		if item.Action == "slot_bind" {
-			quickCount++
-			if item.Modal == nil || findField(item.Modal.Fields, "agree_compliance") == nil {
-				t.Fatalf("quick-fill preset %q bypassed compliance modal!", item.Label)
-			}
-		}
-	}
-	if quickCount != 4 {
-		t.Fatalf("expected 4 quick-fill presets gated by compliance modal, got %d", quickCount)
-	}
 
-	// 2. Customer slot_bind without agree_compliance=true MUST be rejected with 0 FortiGate HTTP calls.
+	// 2. Customer slot_bind (custom OR preset) without agree_compliance=true MUST be rejected with 0 FortiGate HTTP calls.
 	fh.resetCounts()
 	noAgree := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
 		Service: svc, Config: cfg,
 		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22"},
 	})
+	presetNoAgree := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot0.ID, "preset": "rdp"},
+	})
 	badAgree := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
 		Service: svc, Config: cfg,
 		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "agree_compliance": "no"},
 	})
-	if noAgree.UserError == "" || badAgree.UserError == "" || fh.httpCalls != 0 {
-		t.Fatalf("expected compliance rejection with 0 FortiGate calls, noAgree=%q badAgree=%q http=%d", noAgree.UserError, badAgree.UserError, fh.httpCalls)
+	if noAgree.UserError == "" || presetNoAgree.UserError == "" || badAgree.UserError == "" || fh.httpCalls != 0 {
+		t.Fatalf("expected compliance rejection with 0 FortiGate calls, noAgree=%q presetNoAgree=%q badAgree=%q http=%d", noAgree.UserError, presetNoAgree.UserError, badAgree.UserError, fh.httpCalls)
 	}
 
-	// 3. Valid customer agreement succeeds, stores metadata, renders in connect tab, and writes audit log.
+	// 3. Valid customer agreement via preset ("ssh") succeeds, stores metadata, renders in connect tab, and writes audit log.
 	okBind := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
 		Service: svc, Config: cfg,
-		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "agree_compliance": "true"},
+		Input: map[string]string{"slot_id": slot0.ID, "preset": "ssh", "agree_compliance": "true"},
 	})
 	if okBind.UserError != "" {
-		t.Fatalf("expected slot_bind with agree_compliance=true to succeed, got %s", okBind.UserError)
+		t.Fatalf("expected slot_bind preset=ssh with agree_compliance=true to succeed, got %s", okBind.UserError)
 	}
 	assertUIContract(t, okBind)
 	stAfter, _, _ := loadServiceState(svc.ID)
 	if stAfter.ComplianceAcceptedAt == "" || stAfter.ComplianceVersion == "" || stAfter.ComplianceActor != "customer:u-1" {
 		t.Fatalf("expected compliance acceptance recorded on state, got %+v", stAfter)
+	}
+	if stAfter.Slots[0].IntPort != 22 || stAfter.Slots[0].Protocol != "tcp" || stAfter.Slots[0].Remark != "SSH 远程" {
+		t.Fatalf("expected preset ssh to bind TCP 22 SSH 远程, got %+v", stAfter.Slots[0])
 	}
 	connResp := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Actor: sdk.Actor{Type: "customer", ID: "u-1"},
@@ -2630,12 +2671,10 @@ func TestClient_ComplianceAgreement_CustomCopy_And_Enforcement(t *testing.T) {
 	if reSigned.UserError != "" {
 		t.Fatalf("re-signing failed: %s", reSigned.UserError)
 	}
-	// Now already agreed on current version -> quick-fill SSH has nil Modal & slot_bind succeeds without agree_compliance!
-	_, menuAfter := inspectClientModals(svc)
-	for _, item := range menuAfter {
-		if item.Action == "slot_bind" && item.Modal != nil {
-			t.Fatalf("expected no modal on quick-fill preset after signing in first_per_service mode")
-		}
+	// Now already agreed on current version -> bind modal omits agree_compliance checkbox & slot_bind succeeds without it!
+	bindBtnAfter, _ := inspectClientModals(svc)
+	if findField(bindBtnAfter.Modal.Fields, "agree_compliance") != nil {
+		t.Fatalf("expected no agree_compliance field after signing in first_per_service mode")
 	}
 	bindNoPrompt := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
@@ -2653,14 +2692,9 @@ func TestClient_ComplianceAgreement_CustomCopy_And_Enforcement(t *testing.T) {
 	})
 	assertUIContract(t, offSave)
 	stPro, _, _ := loadServiceState(svcPro.ID)
-	proBindBtn, proMenu := inspectClientModals(svcPro)
+	proBindBtn, _ := inspectClientModals(svcPro)
 	if findField(proBindBtn.Modal.Fields, "agree_compliance") != nil {
 		t.Fatalf("expected no compliance field when mode=off")
-	}
-	for _, item := range proMenu {
-		if item.Action == "slot_bind" && item.Modal != nil {
-			t.Fatalf("expected no modal on quick-fill when mode=off")
-		}
 	}
 	proBind := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-2"},
@@ -2669,5 +2703,51 @@ func TestClient_ComplianceAgreement_CustomCopy_And_Enforcement(t *testing.T) {
 	})
 	if proBind.UserError != "" {
 		t.Fatalf("expected bind to succeed in off mode, got %s", proBind.UserError)
+	}
+
+	// 7. Admin enhancements: plan_set tier_preset, admin_slot_change_ext ext_mode=reroll, admin slot_bind preset=unbind.
+	tierPro := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "plan_set", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfg, Input: map[string]string{"plan_id": "plan-custom", "plan_name": "自定义测试", "tier_preset": "pro"},
+	})
+	if tierPro.UserError != "" {
+		t.Fatalf("plan_set tier_preset=pro failed: %s", tierPro.UserError)
+	}
+	tiers := loadPlanTiers()
+	if tiers["plan-custom"].PortQuota != 10 || tiers["plan-custom"].WhitelistQuota != 5 {
+		t.Fatalf("expected plan_set tier_preset=pro to set 10/5, got %+v", tiers["plan-custom"])
+	}
+
+	prevPort := stAfter.Slots[0].ExtPort
+	rerollResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Action: "admin_slot_change_ext", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Service: svc, Config: cfg, Input: map[string]string{"slot_id": slot0.ID, "ext_mode": "reroll"},
+	})
+	if rerollResp.UserError != "" {
+		t.Fatalf("admin_slot_change_ext ext_mode=reroll failed: %s", rerollResp.UserError)
+	}
+	stReroll, _, _ := loadServiceState(svc.ID)
+	var foundNew bool
+	for _, sl := range stReroll.Slots {
+		if sl.ID == slot0.ID && sl.ExtPort != prevPort {
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Fatalf("expected ext_mode=reroll to change slot0 port away from %d", prevPort)
+	}
+
+	unbindPreset := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Action: "slot_bind", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Service: svc, Config: cfg, Input: map[string]string{"slot_id": slot0.ID, "preset": "unbind"},
+	})
+	if unbindPreset.UserError != "" {
+		t.Fatalf("admin slot_bind preset=unbind failed: %s", unbindPreset.UserError)
+	}
+	stUnbound, _, _ := loadServiceState(svc.ID)
+	for _, sl := range stUnbound.Slots {
+		if sl.ID == slot0.ID && sl.Mapped {
+			t.Fatalf("expected preset=unbind to unmap slot0, got %+v", sl)
+		}
 	}
 }

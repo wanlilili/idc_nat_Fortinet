@@ -1,4 +1,4 @@
-VERSION ?= 1.5.0
+VERSION ?= 1.6.0
 DIST_ZIP := dist/idc_nat_fortinet-v$(VERSION).zip
 
 .PHONY: all test build package clean

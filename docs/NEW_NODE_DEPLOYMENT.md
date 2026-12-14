@@ -1,6 +1,6 @@
 # PVE + FortiGate-VM 多节点标准化部署手册（生产交付版）
 
-> **适用架构**：Proxmox VE 9.x（双网桥：`vmbr0` 公网管理、`vmbr1` 纯二层内部隔离） + FortiGate-VM64-KVM `v7.4.1`（`port1` 接 `vmbr0`、`port2` 接 `vmbr1`） + 财务计费插件 [`idc_nat_fortinet` v1.5.0](../dist/idc_nat_fortinet-v1.5.0.zip)。
+> **适用架构**：Proxmox VE 9.x（双网桥：`vmbr0` 公网管理、`vmbr1` 纯二层内部隔离） + FortiGate-VM64-KVM `v7.4.1`（`port1` 接 `vmbr0`、`port2` 接 `vmbr1`） + 财务计费插件 [`idc_nat_fortinet` v1.6.0](../dist/idc_nat_fortinet-v1.6.0.zip)。
 >
 > **配套基线脚本**：[`docs/fortigate-new-node-baseline.cli`](./fortigate-new-node-baseline.cli)（已脱敏、含完整 139 条域名审计规则与离线特征库强化）。
 
@@ -24,7 +24,7 @@ flowchart LR
         end
         GuestVM["客户 VM (仅挂 vmbr1: 100.64.100.x + V6 /113)"]
     end
-    Billing["idc-Billing 财务面板 (idc_nat_fortinet v1.5.0)"]
+    Billing["idc-Billing 财务面板 (idc_nat_fortinet v1.6.0)"]
 
     Internet <-->|"IPv4 入出站 NAT / IPv6 公网直连"| Upstream
     Upstream <--> VMBR0
@@ -320,9 +320,9 @@ execute api-user generate-key idc-billing
 
 ---
 
-## 5. 第五阶段：`idc-Billing` 插件（v1.5.0）多节点接入与联调
+## 5. 第五阶段：`idc-Billing` 插件（v1.6.0）多节点接入与联调
 
-确保系统内已部署并启用 [`idc_nat_fortinet-v1.5.0.zip`](../dist/idc_nat_fortinet-v1.5.0.zip)（含 KV 批量快照秒开后台与用户端合规协议弹窗）。
+确保系统内已部署并启用 [`idc_nat_fortinet-v1.6.0.zip`](../dist/idc_nat_fortinet-v1.6.0.zip)（含 KV 批量快照秒开后台与用户端合规协议弹窗）。
 
 1. **放行宿主出站白名单**：
    - 打开 `idc-Billing` 后台 → 插件管理 → **NAT 端口映射 · 设置**。

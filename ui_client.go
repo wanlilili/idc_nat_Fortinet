@@ -331,8 +331,8 @@ func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, c
 	for _, s := range st.Slots {
 		extAddr := fmt.Sprintf("%s:%d", s.ExtIP, s.ExtPort)
 
-		targetCell := sdk.Cell{Text: "未配置", Tone: "neutral"}
-		statusText, statusTone := "未配置", "neutral"
+		targetCell := sdk.Cell{Text: "—", Tone: "neutral"}
+		statusText, statusTone := "待配置", "neutral"
 		if s.Mapped {
 			targetCell = sdk.Cell{
 				Text: fmt.Sprintf("%s → %d", ProtocolLabel(s.Protocol), s.IntPort),
@@ -361,39 +361,9 @@ func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, c
 			}
 			bindDesc := "设置转发至实例内部的目标协议与端口号"
 			bindSubmit := "保存配置"
-			bindFields := []sdk.FormField{
-				{
-					Key:      "protocol",
-					Label:    "传输协议",
-					Type:     "select",
-					Value:    curProto,
-					Required: true,
-					Options: []sdk.SelectOption{
-						{Value: "tcp", Label: "TCP"},
-						{Value: "udp", Label: "UDP"},
-						{Value: "tcp_udp", Label: "TCP 与 UDP"},
-					},
-				},
-				{
-					Key:         "int_port",
-					Label:       "内网目标端口",
-					Type:        "number",
-					Value:       curIntPort,
-					Placeholder: "1–65535，例如 22 或 3389",
-					Required:    true,
-				},
-				{
-					Key:         "remark",
-					Label:       "备注",
-					Type:        "text",
-					Value:       s.Remark,
-					Placeholder: "选填，例如 SSH 远程",
-				},
-			}
 			if needCompliance {
 				bindDesc = buildComplianceDescription(cc, bindDesc)
-				bindSubmit = "同意合规承诺并保存"
-				bindFields = append(bindFields, buildComplianceField(cc))
+				bindSubmit = "同意并保存"
 			}
 			rowBtns = append(rowBtns, sdk.Button{
 				Label:  bindLabel,
@@ -404,14 +374,28 @@ func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, c
 					Title:       "配置内网转发 · " + extAddr,
 					Description: bindDesc,
 					SubmitLabel: bindSubmit,
-					Fields:      bindFields,
+					Fields:      buildSlotForwardModalFields(curProto, curIntPort, s.Remark, false, cc, needCompliance),
 				},
 			})
 
-			rowBtns = append(rowBtns, buildClientSlotActionMenu(s, extAddr, cc, needCompliance))
+			rowBtns = append(rowBtns, sdk.Button{
+				Label:     "复制",
+				Action:    "copy",
+				CopyValue: extAddr,
+				Style:     "ghost",
+			})
+			if s.Mapped {
+				rowBtns = append(rowBtns, sdk.Button{
+					Label:   "停用",
+					Action:  "slot_unbind",
+					Style:   "danger",
+					Confirm: fmt.Sprintf("确认停用 %s 的端口转发？公网端口 %d 将继续为您保留。", extAddr, s.ExtPort),
+					Values:  map[string]string{"slot_id": s.ID},
+				})
+			}
 		} else {
 			rowBtns = append(rowBtns, sdk.Button{
-				Label:     "复制地址",
+				Label:     "复制",
 				Action:    "copy",
 				CopyValue: extAddr,
 				Style:     "ghost",
@@ -450,57 +434,68 @@ func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, c
 	return blocks
 }
 
-func buildClientSlotActionMenu(s PortSlot, extAddr string, cc ComplianceConfig, needCompliance bool) sdk.Button {
-	mkQuick := func(label, desc, badge, proto, intPort, remark string) sdk.Button {
-		btn := sdk.Button{
-			Label:       label,
-			Description: desc,
-			Badge:       badge,
-			Action:      "slot_bind",
-			Values: map[string]string{
-				"slot_id":  s.ID,
-				"protocol": proto,
-				"int_port": intPort,
-				"remark":   remark,
-			},
-		}
-		if needCompliance {
-			btn.Modal = &sdk.ModalSpec{
-				Title:       "合规使用承诺 · " + label,
-				Description: buildComplianceDescription(cc, fmt.Sprintf("即将把 %s 映射至内网 %s 端口 %s", extAddr, strings.ToUpper(proto), intPort)),
-				SubmitLabel: "同意并立即生效",
-				Fields:      []sdk.FormField{buildComplianceField(cc)},
-			}
-		}
-		return btn
+func buildSlotForwardModalFields(curProto, curIntPort, curRemark string, allowUnbind bool, cc ComplianceConfig, needCompliance bool) []sdk.FormField {
+	presetOpts := []sdk.SelectOption{
+		{Value: "custom", Label: "自定义协议与端口"},
+		{Value: "ssh", Label: "SSH 远程 · TCP 22"},
+		{Value: "rdp", Label: "Windows 远程桌面 · TCP 3389"},
+		{Value: "http", Label: "Web HTTP · TCP 80"},
+		{Value: "https", Label: "Web HTTPS · TCP 443"},
 	}
-	menu := []sdk.Button{
+	if allowUnbind {
+		presetOpts = append(presetOpts, sdk.SelectOption{Value: "unbind", Label: "停用转发并保留公网端口"})
+	}
+	customDep := &sdk.FieldDependency{Field: "preset", Equals: "custom"}
+	remarkField := sdk.FormField{
+		Key:         "remark",
+		Label:       "备注",
+		Type:        "text",
+		Value:       curRemark,
+		Placeholder: "选填，例如 SSH 远程",
+	}
+	if allowUnbind {
+		remarkField.DependsOn = &sdk.FieldDependency{
+			Field: "preset",
+			In:    []string{"custom", "ssh", "rdp", "http", "https"},
+		}
+	}
+	fields := []sdk.FormField{
 		{
-			Label:       "复制公网地址",
-			Description: extAddr,
-			Action:      "copy",
-			CopyValue:   extAddr,
+			Key:      "preset",
+			Label:    "快捷方式",
+			Type:     "select",
+			Value:    "custom",
+			Required: true,
+			Options:  presetOpts,
 		},
-		mkQuick("映射至 SSH", "转发至实例内网 TCP 22 端口", "TCP 22", "tcp", "22", "SSH 远程"),
-		mkQuick("映射至 RDP", "转发至实例内网 TCP 3389 端口", "TCP 3389", "tcp", "3389", "远程桌面"),
-		mkQuick("映射至 HTTP", "转发至实例内网 TCP 80 端口", "TCP 80", "tcp", "80", "Web HTTP"),
-		mkQuick("映射至 HTTPS", "转发至实例内网 TCP 443 端口", "TCP 443", "tcp", "443", "Web HTTPS"),
+		{
+			Key:       "protocol",
+			Label:     "传输协议",
+			Type:      "select",
+			Value:     curProto,
+			Required:  true,
+			DependsOn: customDep,
+			Options: []sdk.SelectOption{
+				{Value: "tcp", Label: "TCP"},
+				{Value: "udp", Label: "UDP"},
+				{Value: "tcp_udp", Label: "TCP 与 UDP"},
+			},
+		},
+		{
+			Key:         "int_port",
+			Label:       "内网目标端口",
+			Type:        "number",
+			Value:       curIntPort,
+			Placeholder: "1–65535，例如 22 或 3389",
+			Required:    true,
+			DependsOn:   customDep,
+		},
+		remarkField,
 	}
-	if s.Mapped {
-		menu = append(menu, sdk.Button{
-			Label:   "停用转发",
-			Action:  "slot_unbind",
-			Style:   "danger",
-			Confirm: fmt.Sprintf("确认停用 %s 的端口转发？公网端口 %d 将继续为您保留。", extAddr, s.ExtPort),
-			Values:  map[string]string{"slot_id": s.ID},
-		})
+	if needCompliance {
+		fields = append(fields, buildComplianceField(cc))
 	}
-	return sdk.Button{
-		Label:  "操作",
-		Action: "slot_menu",
-		Style:  "ghost",
-		Menu:   menu,
-	}
+	return fields
 }
 
 func buildClientWhitelistTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, eq EffectiveQuota, canMutate bool, wlDisabledReason string, addWLModal *sdk.ModalSpec) []sdk.Block {

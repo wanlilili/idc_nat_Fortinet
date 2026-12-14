@@ -123,20 +123,19 @@ func buildComplianceDescription(cc ComplianceConfig, baseDesc string) string {
 	if strings.TrimSpace(baseDesc) == "" {
 		return agreement
 	}
-	return baseDesc + "\n\n" + agreement
+	return strings.TrimSpace(baseDesc) + " · " + agreement
 }
 
 func buildComplianceField(cc ComplianceConfig) sdk.FormField {
 	return sdk.FormField{
 		Key:      "agree_compliance",
 		Label:    emptyFallback(strings.TrimSpace(cc.CheckboxLabel), "合规承诺确认"),
-		Type:     "select",
+		Type:     "multiselect",
 		Value:    "",
 		Required: true,
-		Help:     "请选择同意上述合规使用条款后提交配置",
+		Help:     "勾选同意后方可保存配置，未勾选视为不同意将无法提交",
 		Options: []sdk.SelectOption{
-			{Value: "", Label: "请选择是否同意并承诺合规使用"},
-			{Value: "true", Label: "我已阅读并承诺严格遵守上述合规使用条款"},
+			{Value: "true", Label: "我已阅读并同意严格遵守上述合规使用承诺条款"},
 		},
 	}
 }

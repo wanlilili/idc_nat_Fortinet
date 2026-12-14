@@ -58,18 +58,29 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 
 	case "admin_slot_change_ext":
 		slotID := TrimInput(req.Input, "slot_id")
-		newPort, err := strconv.Atoi(TrimInput(req.Input, "ext_port"))
-		if err != nil {
-			return &sdk.Response{UserError: "公网端口号必须是整数"}
+		reroll := strings.EqualFold(TrimInput(req.Input, "ext_mode"), "reroll")
+		newPort := 0
+		if !reroll {
+			var err error
+			newPort, err = strconv.Atoi(TrimInput(req.Input, "ext_port"))
+			if err != nil {
+				return &sdk.Response{UserError: "公网端口号必须是整数"}
+			}
 		}
-		s, oldPort, err := AdminChangeSlotExtPort(cfg, svc, staffLabel, slotID, newPort, false)
+		s, oldPort, err := AdminChangeSlotExtPort(cfg, svc, staffLabel, slotID, newPort, reroll)
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
 		}
+		msg := fmt.Sprintf("公网端口已由 %d 调整为 %s:%d", oldPort, s.ExtIP, s.ExtPort)
+		auditVerb := "admin change extport"
+		if reroll {
+			msg = fmt.Sprintf("公网端口已由 %d 重新随机分配为 %s:%d", oldPort, s.ExtIP, s.ExtPort)
+			auditVerb = "admin reroll"
+		}
 		return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
 			Tone: "success",
-			Text: fmt.Sprintf("公网端口已由 %d 调整为 %s:%d", oldPort, s.ExtIP, s.ExtPort),
-		}, fmt.Sprintf("admin change extport %d->%d", oldPort, s.ExtPort))
+			Text: msg,
+		}, fmt.Sprintf("%s %d->%d", auditVerb, oldPort, s.ExtPort))
 
 	case "admin_slot_reroll":
 		slotID := TrimInput(req.Input, "slot_id")
@@ -103,6 +114,16 @@ func handleAdminServicePanel(cfg *Settings, req *sdk.Request) *sdk.Response {
 		}, fmt.Sprintf("admin delete slot %s:%d", s.ExtIP, s.ExtPort))
 
 	case "slot_bind":
+		if strings.EqualFold(TrimInput(req.Input, "preset"), "unbind") || strings.EqualFold(TrimInput(req.Input, "bind_op"), "unbind") {
+			s, err := UnbindSlot(cfg, svc, staffLabel, true, TrimInput(req.Input, "slot_id"))
+			if err != nil {
+				return &sdk.Response{UserError: err.Error()}
+			}
+			return renderAdminServicePanel(cfg, svc, "ports", &sdk.Notice{
+				Tone: "warning",
+				Text: fmt.Sprintf("已停用 %s:%d 的转发规则", s.ExtIP, s.ExtPort),
+			}, fmt.Sprintf("admin unbind %s:%d", s.ExtIP, s.ExtPort))
+		}
 		s, err := BindSlot(cfg, svc, staffLabel, true, req.Input)
 		if err != nil {
 			return &sdk.Response{UserError: err.Error()}
@@ -483,8 +504,8 @@ func buildAdminServiceSlotsBlocks(cfg *Settings, svc *sdk.Service, st *ServiceNA
 	rows := make([]sdk.Row, 0, len(st.Slots))
 	for _, s := range st.Slots {
 		extAddr := fmt.Sprintf("%s:%d", s.ExtIP, s.ExtPort)
-		targetCell := sdk.Cell{Text: "未配置", Tone: "neutral"}
-		statusText, statusTone := "未配置", "neutral"
+		targetCell := sdk.Cell{Text: "—", Tone: "neutral"}
+		statusText, statusTone := "待配置", "neutral"
 		curProto := "tcp"
 		curIntPort := ""
 
@@ -501,85 +522,63 @@ func buildAdminServiceSlotsBlocks(cfg *Settings, svc *sdk.Service, st *ServiceNA
 			}
 		}
 
-		menu := []sdk.Button{
+		extManualDep := &sdk.FieldDependency{Field: "ext_mode", Equals: "manual"}
+		btns := []sdk.Button{
 			{
-				Label:   "随机更换外网端口",
-				Action:  "admin_slot_reroll",
-				Confirm: fmt.Sprintf("确认将 %s 随机更换为新的空闲公网端口？", extAddr),
-				Values:  map[string]string{"slot_id": s.ID},
+				Label:  "外网端口",
+				Action: "admin_slot_change_ext",
+				Style:  "primary",
+				Values: map[string]string{"slot_id": s.ID},
+				Modal: &sdk.ModalSpec{
+					Title:       fmt.Sprintf("调整公网端口 · 原端口 %d", s.ExtPort),
+					Description: "仅限管理员操作。已启用规则将自动迁移至新公网端口并清理旧规则。",
+					SubmitLabel: "确认变更",
+					Fields: []sdk.FormField{
+						{
+							Key:      "ext_mode",
+							Label:    "变更方式",
+							Type:     "select",
+							Value:    "manual",
+							Required: true,
+							Options: []sdk.SelectOption{
+								{Value: "manual", Label: "指定新的公网端口"},
+								{Value: "reroll", Label: "系统随机更换空闲公网端口"},
+							},
+						},
+						{
+							Key:       "ext_port",
+							Label:     "新的公网端口号",
+							Type:      "number",
+							Value:     strconv.Itoa(s.ExtPort),
+							Required:  true,
+							Help:      "请输入 1–65535 之间未被占用的非保留端口",
+							DependsOn: extManualDep,
+						},
+					},
+				},
 			},
 		}
 		if apiReady {
-			menu = append(menu, sdk.Button{
-				Label:  "配置内网转发",
+			btns = append(btns, sdk.Button{
+				Label:  "内网转发",
 				Action: "slot_bind",
+				Style:  "secondary",
 				Values: map[string]string{"slot_id": s.ID},
 				Modal: &sdk.ModalSpec{
-					Title:       "配置内网转发 · " + extAddr,
-					SubmitLabel: "保存并同步",
-					Fields: []sdk.FormField{
-						{
-							Key:      "protocol",
-							Label:    "传输协议",
-							Type:     "select",
-							Value:    curProto,
-							Required: true,
-							Options: []sdk.SelectOption{
-								{Value: "tcp", Label: "TCP"},
-								{Value: "udp", Label: "UDP"},
-								{Value: "tcp_udp", Label: "TCP 与 UDP"},
-							},
-						},
-						{Key: "int_port", Label: "内网端口", Type: "number", Value: curIntPort, Required: true},
-						{Key: "remark", Label: "备注", Type: "text", Value: s.Remark},
-					},
+					Title:       "管理内网转发 · " + extAddr,
+					Description: "支持快捷预设、自定义内网端口映射，或在已启用时停用转发。",
+					SubmitLabel: "保存配置",
+					Fields:      buildSlotForwardModalFields(curProto, curIntPort, s.Remark, s.Mapped, ComplianceConfig{}, false),
 				},
 			})
 		}
-		if s.Mapped && apiReady {
-			menu = append(menu, sdk.Button{
-				Label:  "停用转发",
-				Action: "slot_unbind",
-				Values: map[string]string{"slot_id": s.ID},
-			})
-		}
-		menu = append(menu, sdk.Button{
-			Label:   "删除槽位",
+		btns = append(btns, sdk.Button{
+			Label:   "删除",
 			Action:  "admin_slot_delete",
 			Style:   "danger",
 			Confirm: fmt.Sprintf("确认永久删除槽位 %s 并回收公网端口？", extAddr),
 			Values:  map[string]string{"slot_id": s.ID},
 		})
-
-		btns := []sdk.Button{
-			{
-				Label:  "改公网端口",
-				Action: "admin_slot_change_ext",
-				Style:  "primary",
-				Values: map[string]string{"slot_id": s.ID},
-				Modal: &sdk.ModalSpec{
-					Title:       fmt.Sprintf("变更公网端口 · 原端口 %d", s.ExtPort),
-					Description: "仅限管理员操作。已启用规则将自动迁移至新公网端口后清理旧规则。",
-					SubmitLabel: "确认变更",
-					Fields: []sdk.FormField{
-						{
-							Key:      "ext_port",
-							Label:    "新的公网端口号",
-							Type:     "number",
-							Value:    strconv.Itoa(s.ExtPort),
-							Required: true,
-							Help:     "请输入 1–65535 之间未被占用的非保留端口",
-						},
-					},
-				},
-			},
-			{
-				Label:  "操作",
-				Action: "admin_slot_menu",
-				Style:  "ghost",
-				Menu:   menu,
-			},
-		}
 
 		rows = append(rows, sdk.Row{
 			Cells: []sdk.Cell{

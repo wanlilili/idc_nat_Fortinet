@@ -366,10 +366,24 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 		if planID == "" {
 			return &sdk.Response{UserError: "缺少套餐 ID"}
 		}
-		ports, err1 := strconv.Atoi(TrimInput(req.Input, "ports"))
-		wl, err2 := strconv.Atoi(TrimInput(req.Input, "wl"))
-		if err1 != nil || err2 != nil || ports < 0 || ports > 1000 || wl < 0 || wl > 200 {
-			return &sdk.Response{UserError: "固定端口配额需在 0–1000，白名单配额需在 0–200"}
+		var ports, wl int
+		var presetLabel string
+		switch strings.ToLower(TrimInput(req.Input, "tier_preset")) {
+		case "standard":
+			ports, wl, presetLabel = 5, 3, "基础套餐"
+		case "pro":
+			ports, wl, presetLabel = 10, 5, "高阶套餐"
+		case "disable":
+			ports, wl, presetLabel = 0, 0, "已禁用"
+		case "", "custom":
+			var err1, err2 error
+			ports, err1 = strconv.Atoi(TrimInput(req.Input, "ports"))
+			wl, err2 = strconv.Atoi(TrimInput(req.Input, "wl"))
+			if err1 != nil || err2 != nil || ports < 0 || ports > 1000 || wl < 0 || wl > 200 {
+				return &sdk.Response{UserError: "固定端口配额需在 0–1000，白名单配额需在 0–200"}
+			}
+		default:
+			return &sdk.Response{UserError: "无效的套餐档位预设"}
 		}
 		gwID := TrimInput(req.Input, "gateway_id")
 		if gwID != "" {
@@ -387,7 +401,9 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 		}
 		label := SanitizeRemark(TrimInput(req.Input, "label"))
 		if label == "" {
-			if ports == 0 {
+			if presetLabel != "" {
+				label = presetLabel
+			} else if ports == 0 {
 				label = "已禁用端口映射"
 			} else {
 				label = fmt.Sprintf("%d 端口 · %d 白名单", ports, wl)
@@ -1598,23 +1614,17 @@ func buildAdminGatewaysTab(cfg *Settings, gws []FortiGateway, healthMap map[stri
 					Modal:  buildGatewayEditModal(&gw, nodeOpts),
 				},
 				sdk.Button{
-					Label:  "操作",
-					Action: "gw_menu",
-					Style:  "ghost",
-					Menu: []sdk.Button{
-						{
-							Label:  "检测连通性",
-							Action: "health_check_gw",
-							Values: map[string]string{"gw_id": gw.ID, "tab": "gateways"},
-						},
-						{
-							Label:        "删除网关节点",
-							Action:       "gw_delete",
-							Style:        "danger",
-							ConfirmInput: "DELETE",
-							Values:       map[string]string{"gw_id": gw.ID},
-						},
-					},
+					Label:  "检测",
+					Action: "health_check_gw",
+					Style:  "secondary",
+					Values: map[string]string{"gw_id": gw.ID, "tab": "gateways"},
+				},
+				sdk.Button{
+					Label:        "删除",
+					Action:       "gw_delete",
+					Style:        "danger",
+					ConfirmInput: "DELETE",
+					Values:       map[string]string{"gw_id": gw.ID},
 				},
 			)
 		}
@@ -1938,47 +1948,47 @@ func buildAdminPlansTab(cfg *Settings, gws []FortiGateway, tiers map[string]Plan
 		}
 
 		subSpec := fmt.Sprintf("%d 核 %gG · %s", p.CPUCores, float64(p.MemoryMB)/1024.0, emptyFallback(p.Location, p.GroupName))
-		menu := []sdk.Button{
+		customTierDep := &sdk.FieldDependency{Field: "tier_preset", Equals: "custom"}
+		planBtns := []sdk.Button{
 			{
-				Label:  "设为基础档 5 端口 3 白名单",
+				Label:  "配置配额",
 				Action: "plan_set",
-				Values: map[string]string{
-					"plan_id":   p.ID,
-					"plan_name": p.Name,
-					"ports":     "5",
-					"wl":        "3",
-					"label":     "基础套餐",
-				},
-			},
-			{
-				Label:  "设为高阶档 10 端口 5 白名单",
-				Action: "plan_set",
-				Values: map[string]string{
-					"plan_id":   p.ID,
-					"plan_name": p.Name,
-					"ports":     "10",
-					"wl":        "5",
-					"label":     "高阶套餐",
-				},
-			},
-			{
-				Label:  "禁用该套餐端口映射",
-				Action: "plan_set",
-				Style:  "danger",
-				Values: map[string]string{
-					"plan_id":   p.ID,
-					"plan_name": p.Name,
-					"ports":     "0",
-					"wl":        "0",
-					"label":     "已禁用",
+				Style:  "secondary",
+				Values: map[string]string{"plan_id": p.ID, "plan_name": p.Name},
+				Modal: &sdk.ModalSpec{
+					Title:       "配置套餐配额 · " + p.Name,
+					Description: "支持一键切换标准档位或自定义固定端口数，设为 0 则关闭 NAT 映射能力。",
+					SubmitLabel: "保存配置",
+					Fields: []sdk.FormField{
+						{
+							Key:      "tier_preset",
+							Label:    "配额档位",
+							Type:     "select",
+							Value:    "custom",
+							Required: true,
+							Options: []sdk.SelectOption{
+								{Value: "custom", Label: "自定义端口与白名单"},
+								{Value: "standard", Label: "基础档 · 5 端口 3 白名单"},
+								{Value: "pro", Label: "高阶档 · 10 端口 5 白名单"},
+								{Value: "disable", Label: "禁用该套餐端口映射"},
+							},
+						},
+						{Key: "ports", Label: "固定分配公网端口数", Type: "number", Value: strconv.Itoa(curPorts), Required: true, DependsOn: customTierDep},
+						{Key: "wl", Label: "源 IP 白名单上限", Type: "number", Value: strconv.Itoa(curWL), Required: true, DependsOn: customTierDep},
+						{Key: "gateway_id", Label: "指定网关节点", Type: "select", Value: curGw, Options: gwOpts},
+						{Key: "public_ip", Label: "指定公网入口地址", Type: "select", Value: "", Options: poolOpts},
+						{Key: "label", Label: "档位展示名称", Type: "text", Placeholder: "例如 旗舰独享档"},
+					},
 				},
 			},
 		}
 		if hasRule {
-			menu = append(menu, sdk.Button{
-				Label:  "恢复继承默认",
-				Action: "plan_clear",
-				Values: map[string]string{"plan_id": p.ID},
+			planBtns = append(planBtns, sdk.Button{
+				Label:   "重置",
+				Action:  "plan_clear",
+				Style:   "ghost",
+				Confirm: fmt.Sprintf("确认清除套餐 %s 的自定义配额并恢复继承默认规则？", p.Name),
+				Values:  map[string]string{"plan_id": p.ID},
 			})
 		}
 
@@ -1989,32 +1999,7 @@ func buildAdminPlansTab(cfg *Settings, gws []FortiGateway, tiers map[string]Plan
 				{Text: effSource},
 				{Text: effPubIP, Mono: true},
 			},
-			Buttons: []sdk.Button{
-				{
-					Label:  "自定义配额",
-					Action: "plan_set",
-					Style:  "secondary",
-					Values: map[string]string{"plan_id": p.ID, "plan_name": p.Name},
-					Modal: &sdk.ModalSpec{
-						Title:       "自定义套餐配额 · " + p.Name,
-						Description: "固定端口数设为 0 可禁止该套餐实例使用端口映射服务。",
-						SubmitLabel: "保存配置",
-						Fields: []sdk.FormField{
-							{Key: "ports", Label: "固定分配公网端口数", Type: "number", Value: strconv.Itoa(curPorts), Required: true},
-							{Key: "wl", Label: "源 IP 白名单上限", Type: "number", Value: strconv.Itoa(curWL), Required: true},
-							{Key: "gateway_id", Label: "指定网关节点", Type: "select", Value: curGw, Options: gwOpts},
-							{Key: "public_ip", Label: "指定公网入口地址", Type: "select", Value: "", Options: poolOpts},
-							{Key: "label", Label: "档位展示名称", Type: "text", Placeholder: "例如 旗舰独享档"},
-						},
-					},
-				},
-				{
-					Label:  "操作",
-					Action: "plan_menu",
-					Style:  "ghost",
-					Menu:   menu,
-				},
-			},
+			Buttons: planBtns,
 		})
 	}
 
