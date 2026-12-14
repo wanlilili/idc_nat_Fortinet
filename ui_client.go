@@ -247,7 +247,10 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 		}
 	}
 
-	portsBlocks := buildClientSlotsTab(cfg, svc, st, canMutate)
+	cc := loadComplianceConfig()
+	needCompliance := canMutate && needsCompliancePrompt(cc, st)
+
+	portsBlocks := buildClientSlotsTab(cfg, svc, st, canMutate, cc, needCompliance)
 	wlBlocks := buildClientWhitelistTab(cfg, svc, st, eq, canMutate, wlDisabledReason, addWLModal)
 	guideBlocks := buildClientConnectTab(svc, st, eq, intIPDisplay)
 
@@ -304,7 +307,7 @@ func renderClientPanel(cfg *Settings, svc *sdk.Service, activeTab string, notice
 	}
 }
 
-func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, canMutate bool) []sdk.Block {
+func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, canMutate bool, cc ComplianceConfig, needCompliance bool) []sdk.Block {
 	var blocks []sdk.Block
 	if st.SyncError != "" {
 		blocks = append(blocks, sdk.Block{
@@ -356,6 +359,42 @@ func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, c
 				curProto = s.Protocol
 				curIntPort = strconv.Itoa(s.IntPort)
 			}
+			bindDesc := "设置转发至实例内部的目标协议与端口号"
+			bindSubmit := "保存配置"
+			bindFields := []sdk.FormField{
+				{
+					Key:      "protocol",
+					Label:    "传输协议",
+					Type:     "select",
+					Value:    curProto,
+					Required: true,
+					Options: []sdk.SelectOption{
+						{Value: "tcp", Label: "TCP"},
+						{Value: "udp", Label: "UDP"},
+						{Value: "tcp_udp", Label: "TCP 与 UDP"},
+					},
+				},
+				{
+					Key:         "int_port",
+					Label:       "内网目标端口",
+					Type:        "number",
+					Value:       curIntPort,
+					Placeholder: "1–65535，例如 22 或 3389",
+					Required:    true,
+				},
+				{
+					Key:         "remark",
+					Label:       "备注",
+					Type:        "text",
+					Value:       s.Remark,
+					Placeholder: "选填，例如 SSH 远程",
+				},
+			}
+			if needCompliance {
+				bindDesc = buildComplianceDescription(cc, bindDesc)
+				bindSubmit = "同意合规承诺并保存"
+				bindFields = append(bindFields, buildComplianceField(cc))
+			}
 			rowBtns = append(rowBtns, sdk.Button{
 				Label:  bindLabel,
 				Action: "slot_bind",
@@ -363,41 +402,13 @@ func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, c
 				Values: map[string]string{"slot_id": s.ID},
 				Modal: &sdk.ModalSpec{
 					Title:       "配置内网转发 · " + extAddr,
-					Description: "设置转发至实例内部的目标协议与端口号",
-					SubmitLabel: "保存配置",
-					Fields: []sdk.FormField{
-						{
-							Key:      "protocol",
-							Label:    "传输协议",
-							Type:     "select",
-							Value:    curProto,
-							Required: true,
-							Options: []sdk.SelectOption{
-								{Value: "tcp", Label: "TCP"},
-								{Value: "udp", Label: "UDP"},
-								{Value: "tcp_udp", Label: "TCP 与 UDP"},
-							},
-						},
-						{
-							Key:         "int_port",
-							Label:       "内网目标端口",
-							Type:        "number",
-							Value:       curIntPort,
-							Placeholder: "1–65535，例如 22 或 3389",
-							Required:    true,
-						},
-						{
-							Key:         "remark",
-							Label:       "备注",
-							Type:        "text",
-							Value:       s.Remark,
-							Placeholder: "选填，例如 SSH 远程",
-						},
-					},
+					Description: bindDesc,
+					SubmitLabel: bindSubmit,
+					Fields:      bindFields,
 				},
 			})
 
-			rowBtns = append(rowBtns, buildClientSlotActionMenu(s, extAddr))
+			rowBtns = append(rowBtns, buildClientSlotActionMenu(s, extAddr, cc, needCompliance))
 		} else {
 			rowBtns = append(rowBtns, sdk.Button{
 				Label:     "复制地址",
@@ -439,9 +450,9 @@ func buildClientSlotsTab(cfg *Settings, svc *sdk.Service, st *ServiceNATState, c
 	return blocks
 }
 
-func buildClientSlotActionMenu(s PortSlot, extAddr string) sdk.Button {
+func buildClientSlotActionMenu(s PortSlot, extAddr string, cc ComplianceConfig, needCompliance bool) sdk.Button {
 	mkQuick := func(label, desc, badge, proto, intPort, remark string) sdk.Button {
-		return sdk.Button{
+		btn := sdk.Button{
 			Label:       label,
 			Description: desc,
 			Badge:       badge,
@@ -453,6 +464,15 @@ func buildClientSlotActionMenu(s PortSlot, extAddr string) sdk.Button {
 				"remark":   remark,
 			},
 		}
+		if needCompliance {
+			btn.Modal = &sdk.ModalSpec{
+				Title:       "合规使用承诺 · " + label,
+				Description: buildComplianceDescription(cc, fmt.Sprintf("即将把 %s 映射至内网 %s 端口 %s", extAddr, strings.ToUpper(proto), intPort)),
+				SubmitLabel: "同意并立即生效",
+				Fields:      []sdk.FormField{buildComplianceField(cc)},
+			}
+		}
+		return btn
 	}
 	menu := []sdk.Button{
 		{
@@ -580,6 +600,9 @@ func buildClientConnectTab(svc *sdk.Service, st *ServiceNATState, eq EffectiveQu
 		{Label: "端口配额", Value: fmt.Sprintf("%d 个，已启用 %d 个", len(st.Slots), st.MappedCount()), Tone: "success"},
 		{Label: "服务档位", Value: emptyFallback(eq.TierLabel, "标准配额"), Tone: "success"},
 		{Label: "最近同步", Value: emptyFallback(st.LastSyncAt, "暂未同步")},
+	}
+	if st.ComplianceAcceptedAt != "" {
+		kvItems = append(kvItems, sdk.KV{Label: "合规承诺", Value: "已签署 · " + st.ComplianceAcceptedAt, Tone: "success"})
 	}
 	if len(svc.IPv6) > 0 {
 		kvItems = append(kvItems, sdk.KV{Label: "公网 IPv6 地址", Value: strings.Join(svc.IPv6, ", "), Mono: true, Tone: "success"})

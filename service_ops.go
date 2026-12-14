@@ -348,6 +348,11 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	if err != nil || !found {
 		return nil, errors.New("未找到该服务器的固定端口记录")
 	}
+	cc := loadComplianceConfig()
+	complianceAgreed := TrimInput(input, "agree_compliance") == "true"
+	if !actorIsStaff && needsCompliancePrompt(cc, st0) && !complianceAgreed {
+		return nil, errors.New("请先阅读并同意端口映射合规使用承诺后再提交")
+	}
 	var targetSlot *PortSlot
 	for i := range st0.Slots {
 		if st0.Slots[i].ID == slotID {
@@ -375,10 +380,15 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	extIntf, prefix, policyID := poolMetaForGatewayIP(pools, gw, extIPForLock)
 
 	var updated *PortSlot
+	var newlyAcceptedCompliance bool
+	var recordedCompliance bool
 	err = withPoolLock(poolLockKey(gw.ID, extIPForLock), func() error {
 		st, found, err := loadServiceState(svc.ID)
 		if err != nil || !found {
 			return errors.New("未找到该服务器的固定端口记录")
+		}
+		if !actorIsStaff && needsCompliancePrompt(cc, st) && !complianceAgreed {
+			return errors.New("请先阅读并同意端口映射合规使用承诺后再提交")
 		}
 		idx := -1
 		for i := range st.Slots {
@@ -508,6 +518,15 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 		st.LastSyncAt = now
 		st.LastSyncOK = true
 		st.SyncError = ""
+		if !actorIsStaff && cc.Enabled && cc.RequireMode != complianceModeOff && complianceAgreed {
+			if st.ComplianceAcceptedAt == "" || st.ComplianceVersion != cc.Version {
+				newlyAcceptedCompliance = true
+			}
+			st.ComplianceAcceptedAt = now
+			st.ComplianceVersion = cc.Version
+			st.ComplianceActor = actorLabel
+			recordedCompliance = true
+		}
 		if err := saveServiceState(st); err != nil {
 			return err
 		}
@@ -533,7 +552,15 @@ func BindSlot(cfg *Settings, svc *sdk.Service, actorLabel string, actorIsStaff b
 	if err != nil {
 		return nil, err
 	}
+	if newlyAcceptedCompliance {
+		cDetail := fmt.Sprintf("%s · 版本 %s", cc.Title, cc.Version)
+		host.Audit("nat.compliance.accept", "service", svc.ID, cDetail, "ok")
+		appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "签署合规承诺", cDetail, "info")
+	}
 	detail := strings.TrimSpace(fmt.Sprintf("%s 绑定 %s %s:%d 转至 %s:%d %s", gw.Name, ProtocolLabel(updated.Protocol), updated.ExtIP, updated.ExtPort, updated.IntIP, updated.IntPort, updated.Remark))
+	if recordedCompliance {
+		detail += " · 已签署合规承诺"
+	}
 	host.Audit("nat.slot.bind", "service", svc.ID, detail, "ok")
 	appendAuditLogWithGw(actorLabel, svc.ID, svc.Hostname, gw.ID, gw.Name, "配置内网端口", detail, "success")
 	return updated, nil

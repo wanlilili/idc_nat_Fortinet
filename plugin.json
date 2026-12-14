@@ -1,7 +1,7 @@
 {
   "id": "idc_nat_fortinet",
   "name": "NAT 端口映射",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "wanlilili",
   "description": "为云主机自动分配固定公网映射端口、管理源 IP 白名单，并提供多网关明文 DNS 与 HTTPS 域名合规审计告警。",
   "abi": 1,

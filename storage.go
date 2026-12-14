@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	sdk "github.com/wanlilili/idc_nat_Fortinet/sdk/pluginsdk"
 )
 
 const (
@@ -17,10 +19,18 @@ const (
 	kvKeyIPPools      = "cfg:ip_pools"
 	kvKeyGateways     = "cfg:gateways"
 	kvKeyDefaultGw    = "cfg:gw_default_meta"
+	kvKeyCompliance   = "cfg:compliance"
 	kvKeyHealth       = "obs:health"
 	kvKeyHealthMap    = "obs:health_map"
+	kvKeyHealthTickAt = "obs:health_tick_unix"
 	kvKeyAuditLog     = "obs:audit"
 	kvKeySyncCache    = "obs:reconcile"
+	kvKeyNodesCache   = "obs:nodes_cache"
+	kvKeyPlansCache   = "obs:plans_cache"
+
+	nodesCacheMaxAgeSec  int64 = 1800
+	plansCacheMaxAgeSec  int64 = 600
+	healthCacheMaxAgeSec int64 = 300
 )
 
 // QuotaOverride lets staff override a single VM's quotas, pinned gateway, or pinned public NAT IP.
@@ -92,25 +102,28 @@ type legacyPortMapping struct {
 
 // ServiceNATState stores a VM's complete NAT state in KV under key `svc:<service_id>`.
 type ServiceNATState struct {
-	ServiceID      string              `json:"service_id"`
-	Hostname       string              `json:"hostname,omitempty"`
-	VMID           int32               `json:"vmid,omitempty"`
-	UserID         string              `json:"user_id,omitempty"`
-	UserEmail      string              `json:"user_email,omitempty"`
-	PlanID         string              `json:"plan_id,omitempty"`
-	PlanName       string              `json:"plan_name,omitempty"`
-	GatewayID      string              `json:"gateway_id,omitempty"`
-	GatewayName    string              `json:"gateway_name,omitempty"`
-	InternalIP     string              `json:"internal_ip,omitempty"`
-	PublicIP       string              `json:"public_ip,omitempty"`
-	Suspended      bool                `json:"suspended,omitempty"`
-	Whitelist      []string            `json:"whitelist,omitempty"`
-	Slots          []PortSlot          `json:"slots,omitempty"`
-	LegacyMappings []legacyPortMapping `json:"mappings,omitempty"`
-	Override       *QuotaOverride      `json:"override,omitempty"`
-	LastSyncAt     string              `json:"last_sync_at,omitempty"`
-	LastSyncOK     bool                `json:"last_sync_ok,omitempty"`
-	SyncError      string              `json:"sync_error,omitempty"`
+	ServiceID            string              `json:"service_id"`
+	Hostname             string              `json:"hostname,omitempty"`
+	VMID                 int32               `json:"vmid,omitempty"`
+	UserID               string              `json:"user_id,omitempty"`
+	UserEmail            string              `json:"user_email,omitempty"`
+	PlanID               string              `json:"plan_id,omitempty"`
+	PlanName             string              `json:"plan_name,omitempty"`
+	GatewayID            string              `json:"gateway_id,omitempty"`
+	GatewayName          string              `json:"gateway_name,omitempty"`
+	InternalIP           string              `json:"internal_ip,omitempty"`
+	PublicIP             string              `json:"public_ip,omitempty"`
+	Suspended            bool                `json:"suspended,omitempty"`
+	Whitelist            []string            `json:"whitelist,omitempty"`
+	Slots                []PortSlot          `json:"slots,omitempty"`
+	LegacyMappings       []legacyPortMapping `json:"mappings,omitempty"`
+	Override             *QuotaOverride      `json:"override,omitempty"`
+	ComplianceAcceptedAt string              `json:"compliance_accepted_at,omitempty"`
+	ComplianceVersion    string              `json:"compliance_version,omitempty"`
+	ComplianceActor      string              `json:"compliance_actor,omitempty"`
+	LastSyncAt           string              `json:"last_sync_at,omitempty"`
+	LastSyncOK           bool                `json:"last_sync_ok,omitempty"`
+	SyncError            string              `json:"sync_error,omitempty"`
 }
 
 func (st *ServiceNATState) MappedCount() int {
@@ -343,14 +356,21 @@ func savePortLease(rec *PortLeaseRecord) error {
 	return host.KVSet(portKVKey(rec.ExtIP, rec.ExtPort), string(b))
 }
 
-func loadPlanTiers() map[string]PlanTierRule {
+func parsePlanTiersRaw(raw string, ok bool) map[string]PlanTierRule {
 	out := map[string]PlanTierRule{}
-	raw, ok, err := host.KVGet(kvKeyPlanTiers)
-	if err != nil || !ok || raw == "" {
+	if !ok || raw == "" {
 		return out
 	}
 	_ = json.Unmarshal([]byte(raw), &out)
 	return out
+}
+
+func loadPlanTiers() map[string]PlanTierRule {
+	raw, ok, err := host.KVGet(kvKeyPlanTiers)
+	if err != nil {
+		return map[string]PlanTierRule{}
+	}
+	return parsePlanTiersRaw(raw, ok)
 }
 
 func savePlanTiers(m map[string]PlanTierRule) error {
@@ -364,9 +384,9 @@ func savePlanTiers(m map[string]PlanTierRule) error {
 	return host.KVSet(kvKeyPlanTiers, string(b))
 }
 
-func loadIPPools(cfg *Settings) []PublicIPPool {
+func parseIPPoolsRaw(cfg *Settings, raw string, ok bool) []PublicIPPool {
 	var pools []PublicIPPool
-	if raw, ok, err := host.KVGet(kvKeyIPPools); err == nil && ok && raw != "" {
+	if ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &pools)
 	}
 	foundPrimary := false
@@ -374,7 +394,7 @@ func loadIPPools(cfg *Settings) []PublicIPPool {
 		if pools[i].GatewayID == "" {
 			pools[i].GatewayID = "default"
 		}
-		if pools[i].IP == cfg.NATPublicIP && pools[i].GatewayID == "default" {
+		if cfg != nil && pools[i].IP == cfg.NATPublicIP && pools[i].GatewayID == "default" {
 			foundPrimary = true
 			if pools[i].ExtInterface == "" {
 				pools[i].ExtInterface = cfg.ExtInterface
@@ -388,7 +408,7 @@ func loadIPPools(cfg *Settings) []PublicIPPool {
 			break
 		}
 	}
-	if !foundPrimary && cfg.NATPublicIP != "" {
+	if !foundPrimary && cfg != nil && cfg.NATPublicIP != "" {
 		primary := PublicIPPool{
 			IP:           cfg.NATPublicIP,
 			GatewayID:    "default",
@@ -401,6 +421,14 @@ func loadIPPools(cfg *Settings) []PublicIPPool {
 		pools = append([]PublicIPPool{primary}, pools...)
 	}
 	return pools
+}
+
+func loadIPPools(cfg *Settings) []PublicIPPool {
+	raw, ok, err := host.KVGet(kvKeyIPPools)
+	if err != nil {
+		return parseIPPoolsRaw(cfg, "", false)
+	}
+	return parseIPPoolsRaw(cfg, raw, ok)
 }
 
 func loadIPPoolsForGateway(cfg *Settings, gw *FortiGateway) []PublicIPPool {
@@ -458,12 +486,20 @@ func saveIPPools(pools []PublicIPPool) error {
 	return host.KVSet(kvKeyIPPools, string(b))
 }
 
-func loadDefaultQuotaConfig() DefaultQuotaConfig {
+func parseDefaultQuotaRaw(raw string, ok bool) DefaultQuotaConfig {
 	var dc DefaultQuotaConfig
-	if raw, ok, err := host.KVGet(kvKeyDefaultQuota); err == nil && ok && raw != "" {
+	if ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &dc)
 	}
 	return dc
+}
+
+func loadDefaultQuotaConfig() DefaultQuotaConfig {
+	raw, ok, err := host.KVGet(kvKeyDefaultQuota)
+	if err != nil {
+		return DefaultQuotaConfig{}
+	}
+	return parseDefaultQuotaRaw(raw, ok)
 }
 
 func saveDefaultQuotaConfig(dc DefaultQuotaConfig) error {
@@ -474,12 +510,8 @@ func saveDefaultQuotaConfig(dc DefaultQuotaConfig) error {
 	return host.KVSet(kvKeyDefaultQuota, string(b))
 }
 
-func effectiveSettingsWithDefaultQuota(cfg *Settings) *Settings {
-	if cfg == nil {
-		return nil
-	}
-	dc := loadDefaultQuotaConfig()
-	if !dc.Configured {
+func applyDefaultQuotaConfig(cfg *Settings, dc DefaultQuotaConfig) *Settings {
+	if cfg == nil || !dc.Configured {
 		return cfg
 	}
 	cp := *cfg
@@ -488,12 +520,27 @@ func effectiveSettingsWithDefaultQuota(cfg *Settings) *Settings {
 	return &cp
 }
 
-func loadDefaultGatewayMeta() DefaultGatewayMeta {
+func effectiveSettingsWithDefaultQuota(cfg *Settings) *Settings {
+	if cfg == nil {
+		return nil
+	}
+	return applyDefaultQuotaConfig(cfg, loadDefaultQuotaConfig())
+}
+
+func parseDefaultGatewayMetaRaw(raw string, ok bool) DefaultGatewayMeta {
 	var m DefaultGatewayMeta
-	if raw, ok, err := host.KVGet(kvKeyDefaultGw); err == nil && ok && raw != "" {
+	if ok && raw != "" {
 		_ = json.Unmarshal([]byte(raw), &m)
 	}
 	return m
+}
+
+func loadDefaultGatewayMeta() DefaultGatewayMeta {
+	raw, ok, err := host.KVGet(kvKeyDefaultGw)
+	if err != nil {
+		return DefaultGatewayMeta{}
+	}
+	return parseDefaultGatewayMetaRaw(raw, ok)
 }
 
 func saveDefaultGatewayMeta(m DefaultGatewayMeta) error {
@@ -504,14 +551,21 @@ func saveDefaultGatewayMeta(m DefaultGatewayMeta) error {
 	return host.KVSet(kvKeyDefaultGw, string(b))
 }
 
-func loadExtraGateways() []FortiGateway {
-	raw, ok, err := host.KVGet(kvKeyGateways)
-	if err != nil || !ok || raw == "" {
+func parseExtraGatewaysRaw(raw string, ok bool) []FortiGateway {
+	if !ok || raw == "" {
 		return nil
 	}
 	var out []FortiGateway
 	_ = json.Unmarshal([]byte(raw), &out)
 	return out
+}
+
+func loadExtraGateways() []FortiGateway {
+	raw, ok, err := host.KVGet(kvKeyGateways)
+	if err != nil {
+		return nil
+	}
+	return parseExtraGatewaysRaw(raw, ok)
 }
 
 func saveExtraGateways(gws []FortiGateway) error {
@@ -597,10 +651,10 @@ func buildDefaultGateway(cfg *Settings, meta *DefaultGatewayMeta) FortiGateway {
 	return gw
 }
 
-func loadAllGateways(cfg *Settings) []FortiGateway {
-	meta := loadDefaultGatewayMeta()
+func parseGatewaysFromRaw(cfg *Settings, defMetaRaw string, hasDefMeta bool, extrasRaw string, hasExtras bool) []FortiGateway {
+	meta := parseDefaultGatewayMetaRaw(defMetaRaw, hasDefMeta)
 	defGw := buildDefaultGateway(cfg, &meta)
-	extras := loadExtraGateways()
+	extras := parseExtraGatewaysRaw(extrasRaw, hasExtras)
 	out := make([]FortiGateway, 0, 1+len(extras))
 	out = append(out, defGw)
 	for _, g := range extras {
@@ -626,6 +680,12 @@ func loadAllGateways(cfg *Settings) []FortiGateway {
 		out = append(out, g)
 	}
 	return out
+}
+
+func loadAllGateways(cfg *Settings) []FortiGateway {
+	defRaw, hasDef, _ := host.KVGet(kvKeyDefaultGw)
+	exRaw, hasEx, _ := host.KVGet(kvKeyGateways)
+	return parseGatewaysFromRaw(cfg, defRaw, hasDef, exRaw, hasEx)
 }
 
 func findGatewayByID(cfg *Settings, id string) (*FortiGateway, bool) {
@@ -692,27 +752,32 @@ func saveHealthSnapshot(s *FortiHealthSnapshot) {
 	}
 }
 
-func loadHealthMap() map[string]*FortiHealthSnapshot {
+func parseHealthMapRaw(hmRaw string, hasHm bool, legacyRaw string, hasLegacy bool) map[string]*FortiHealthSnapshot {
 	out := map[string]*FortiHealthSnapshot{}
-	if raw, ok, err := host.KVGet(kvKeyHealthMap); err == nil && ok && raw != "" {
-		_ = json.Unmarshal([]byte(raw), &out)
+	if hasHm && hmRaw != "" {
+		_ = json.Unmarshal([]byte(hmRaw), &out)
 	}
-	if _, hasDef := out["default"]; !hasDef {
-		if raw, ok, err := host.KVGet(kvKeyHealth); err == nil && ok && raw != "" {
-			var s FortiHealthSnapshot
-			if json.Unmarshal([]byte(raw), &s) == nil {
-				if s.GatewayID == "" {
-					s.GatewayID = "default"
-				}
-				out["default"] = &s
+	if _, hasDef := out["default"]; !hasDef && hasLegacy && legacyRaw != "" {
+		var s FortiHealthSnapshot
+		if json.Unmarshal([]byte(legacyRaw), &s) == nil {
+			if s.GatewayID == "" {
+				s.GatewayID = "default"
 			}
+			out["default"] = &s
 		}
 	}
 	return out
 }
 
+func loadHealthMap() map[string]*FortiHealthSnapshot {
+	hmRaw, hasHm, _ := host.KVGet(kvKeyHealthMap)
+	legRaw, hasLeg, _ := host.KVGet(kvKeyHealth)
+	return parseHealthMapRaw(hmRaw, hasHm, legRaw, hasLeg)
+}
+
 func clearHealthSnapshot() {
 	_ = host.KVDelete(kvKeyHealth)
+	_ = host.KVDelete(kvKeyHealthTickAt)
 	m := loadHealthMap()
 	if _, ok := m["default"]; ok {
 		delete(m, "default")
@@ -724,14 +789,21 @@ func clearHealthSnapshot() {
 	}
 }
 
-func loadAuditLogs() []AuditLogItem {
-	raw, ok, err := host.KVGet(kvKeyAuditLog)
-	if err != nil || !ok || raw == "" {
+func parseAuditLogsRaw(raw string, ok bool) []AuditLogItem {
+	if !ok || raw == "" {
 		return nil
 	}
 	var items []AuditLogItem
 	_ = json.Unmarshal([]byte(raw), &items)
 	return items
+}
+
+func loadAuditLogs() []AuditLogItem {
+	raw, ok, err := host.KVGet(kvKeyAuditLog)
+	if err != nil {
+		return nil
+	}
+	return parseAuditLogsRaw(raw, ok)
 }
 
 func appendAuditLog(actor, serviceID, hostname, action, detail, tone string) {
@@ -763,9 +835,8 @@ func appendAuditLogWithGw(actor, serviceID, hostname, gwID, gwName, action, deta
 	}
 }
 
-func loadReconcileReport() *ReconcileReport {
-	raw, ok, err := host.KVGet(kvKeySyncCache)
-	if err != nil || !ok || raw == "" {
+func parseReconcileReportRaw(raw string, ok bool) *ReconcileReport {
+	if !ok || raw == "" {
 		return nil
 	}
 	var r ReconcileReport
@@ -773,6 +844,14 @@ func loadReconcileReport() *ReconcileReport {
 		return nil
 	}
 	return &r
+}
+
+func loadReconcileReport() *ReconcileReport {
+	raw, ok, err := host.KVGet(kvKeySyncCache)
+	if err != nil {
+		return nil
+	}
+	return parseReconcileReportRaw(raw, ok)
 }
 
 func saveReconcileReport(r *ReconcileReport) {
@@ -805,4 +884,313 @@ func withPoolLock(extIP string, fn func() error) error {
 		_ = host.LockRelease(lockKey, tok)
 	}()
 	return fn()
+}
+
+type CachedNode struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Location string `json:"location,omitempty"`
+}
+
+type nodesCachePayload struct {
+	UpdatedAt     string       `json:"updated_at"`
+	UpdatedAtUnix int64        `json:"updated_at_unix"`
+	Nodes         []CachedNode `json:"nodes"`
+}
+
+type plansCachePayload struct {
+	UpdatedAt     string     `json:"updated_at"`
+	UpdatedAtUnix int64      `json:"updated_at_unix"`
+	Plans         []sdk.Plan `json:"plans"`
+}
+
+// AdminPageSnapshot aggregates every KV key needed to render the admin panel in one batch call.
+type AdminPageSnapshot struct {
+	EffectiveCfg    *Settings
+	Gateways        []FortiGateway
+	States          []*ServiceNATState
+	Tiers           map[string]PlanTierRule
+	Pools           []PublicIPPool
+	HealthMap       map[string]*FortiHealthSnapshot
+	AuditLogs       []AuditLogItem
+	ReconcileReport *ReconcileReport
+	DNSAuditCfg     DNSAuditConfig
+	DNSAuditState   DNSAuditRuntimeState
+	DNSAuditAlerts  []DNSAuditAlert
+	Compliance      ComplianceConfig
+	Nodes           []sdk.Node
+	NodesUpdatedAt  string
+	NodesCached     bool
+	Plans           []sdk.Plan
+	PlansUpdatedAt  string
+	PlansCached     bool
+	PlansErr        error
+}
+
+func nodesToSDK(cached []CachedNode) []sdk.Node {
+	out := make([]sdk.Node, 0, len(cached))
+	for _, n := range cached {
+		out = append(out, sdk.Node{
+			ID:       n.ID,
+			Name:     n.Name,
+			Location: n.Location,
+		})
+	}
+	return out
+}
+
+func parseNodesCacheRaw(raw string, ok bool) (*nodesCachePayload, bool) {
+	if !ok || raw == "" {
+		return nil, false
+	}
+	var p nodesCachePayload
+	if json.Unmarshal([]byte(raw), &p) != nil {
+		return nil, false
+	}
+	return &p, true
+}
+
+func loadCachedNodes() ([]sdk.Node, string, bool) {
+	raw, ok, err := host.KVGet(kvKeyNodesCache)
+	if err != nil {
+		return nil, "", false
+	}
+	p, valid := parseNodesCacheRaw(raw, ok)
+	if !valid {
+		return nil, "", false
+	}
+	return nodesToSDK(p.Nodes), p.UpdatedAt, true
+}
+
+func saveNodesCache(nodes []sdk.Node) (*nodesCachePayload, error) {
+	now := nowUTC()
+	cached := make([]CachedNode, 0, len(nodes))
+	for _, n := range nodes {
+		cached = append(cached, CachedNode{
+			ID:       n.ID,
+			Name:     n.Name,
+			Location: n.Location,
+		})
+	}
+	p := &nodesCachePayload{
+		UpdatedAt:     now.Format("2006-01-02 15:04:05 UTC"),
+		UpdatedAtUnix: now.Unix(),
+		Nodes:         cached,
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := host.KVSet(kvKeyNodesCache, string(b)); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// RefreshNodesCache fetches PVE nodes from the host and refreshes the KV cache without blocking admin page loads.
+func RefreshNodesCache() ([]sdk.Node, error) {
+	nodes, err := host.Nodes()
+	if err != nil {
+		return nil, err
+	}
+	_, _ = saveNodesCache(nodes)
+	return nodes, nil
+}
+
+// RefreshNodesCacheIfStale refreshes node metadata in KV at most once every nodesCacheMaxAgeSec.
+func RefreshNodesCacheIfStale(nowUnix int64) {
+	raw, ok, err := host.KVGet(kvKeyNodesCache)
+	if err == nil {
+		if p, valid := parseNodesCacheRaw(raw, ok); valid && nowUnix >= p.UpdatedAtUnix && nowUnix-p.UpdatedAtUnix < nodesCacheMaxAgeSec {
+			return
+		}
+	}
+	if _, err := RefreshNodesCache(); err != nil {
+		host.Log("warn", "background nodes cache refresh failed: "+err.Error())
+	}
+}
+
+func parsePlansCacheRaw(raw string, ok bool) (*plansCachePayload, bool) {
+	if !ok || raw == "" {
+		return nil, false
+	}
+	var p plansCachePayload
+	if json.Unmarshal([]byte(raw), &p) != nil {
+		return nil, false
+	}
+	return &p, true
+}
+
+func savePlansCache(plans []sdk.Plan) (*plansCachePayload, error) {
+	now := nowUTC()
+	p := &plansCachePayload{
+		UpdatedAt:     now.Format("2006-01-02 15:04:05 UTC"),
+		UpdatedAtUnix: now.Unix(),
+		Plans:         plans,
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := host.KVSet(kvKeyPlansCache, string(b)); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// RefreshPlansCache fetches plan definitions from the host and writes them to KV cache.
+func RefreshPlansCache() ([]sdk.Plan, error) {
+	plans, err := host.Plans()
+	if err != nil {
+		return nil, err
+	}
+	_, _ = savePlansCache(plans)
+	return plans, nil
+}
+
+// RefreshPlansCacheIfStale refreshes plan catalog KV cache at most once every plansCacheMaxAgeSec.
+func RefreshPlansCacheIfStale(nowUnix int64) {
+	raw, ok, err := host.KVGet(kvKeyPlansCache)
+	if err == nil {
+		if p, valid := parsePlansCacheRaw(raw, ok); valid && nowUnix >= p.UpdatedAtUnix && nowUnix-p.UpdatedAtUnix < plansCacheMaxAgeSec {
+			return
+		}
+	}
+	if _, err := RefreshPlansCache(); err != nil {
+		host.Log("warn", "background plans cache refresh failed: "+err.Error())
+	}
+}
+
+// RefreshHealthCacheIfStale probes ready enabled FortiGate gateways at most once every healthCacheMaxAgeSec.
+func RefreshHealthCacheIfStale(cfg *Settings, nowUnix int64) {
+	if cfg == nil {
+		return
+	}
+	if raw, ok, err := host.KVGet(kvKeyHealthTickAt); err == nil && ok && raw != "" {
+		if lastUnix, pErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); pErr == nil {
+			if nowUnix >= lastUnix && nowUnix-lastUnix < healthCacheMaxAgeSec {
+				return
+			}
+		}
+	}
+	gws := loadAllGateways(cfg)
+	hasReady := false
+	for i := range gws {
+		if gws[i].Enabled && gws[i].ReadyForAPI() == nil {
+			hasReady = true
+			break
+		}
+	}
+	if !hasReady {
+		return
+	}
+	_ = host.KVSet(kvKeyHealthTickAt, strconv.FormatInt(nowUnix, 10))
+	for i := range gws {
+		if !gws[i].Enabled || gws[i].ReadyForAPI() != nil {
+			continue
+		}
+		_ = RunGatewayHealthCheck(cfg, &gws[i])
+	}
+}
+
+// BuildUsedPortsByIPFromStates aggregates allocated external ports per public IP in memory with zero KV scans.
+func BuildUsedPortsByIPFromStates(states []*ServiceNATState) map[string]map[int]bool {
+	out := make(map[string]map[int]bool)
+	for _, st := range states {
+		for _, s := range st.Slots {
+			if s.ExtIP == "" || s.ExtPort <= 0 {
+				continue
+			}
+			m := out[s.ExtIP]
+			if m == nil {
+				m = map[int]bool{}
+				out[s.ExtIP] = m
+			}
+			m[s.ExtPort] = true
+		}
+	}
+	return out
+}
+
+func loadAdminPageSnapshot(cfg *Settings) *AdminPageSnapshot {
+	keys := []string{
+		kvKeyDefaultQuota,
+		kvKeyDefaultGw,
+		kvKeyGateways,
+		kvKeyPlanTiers,
+		kvKeyIPPools,
+		kvKeyHealthMap,
+		kvKeyHealth,
+		kvKeyAuditLog,
+		kvKeySyncCache,
+		kvKeyDNSAuditCfg,
+		kvKeyDNSAuditState,
+		kvKeyDNSAuditAlert,
+		kvKeyCompliance,
+		kvKeyNodesCache,
+		kvKeyPlansCache,
+	}
+	vals, _ := host.KVBatchGet(keys)
+	if vals == nil {
+		vals = map[string]string{}
+	}
+	get := func(k string) (string, bool) {
+		v, ok := vals[k]
+		return v, ok
+	}
+
+	effCfg := applyDefaultQuotaConfig(cfg, parseDefaultQuotaRaw(get(kvKeyDefaultQuota)))
+	defGwRaw, hasDefGw := get(kvKeyDefaultGw)
+	extGwRaw, hasExtGw := get(kvKeyGateways)
+	poolsRaw, hasPools := get(kvKeyIPPools)
+	hmRaw, hasHm := get(kvKeyHealthMap)
+	legRaw, hasLeg := get(kvKeyHealth)
+
+	states, _ := loadAllServiceStates()
+
+	nodesPayload, hasNodesCache := parseNodesCacheRaw(get(kvKeyNodesCache))
+	var nodes []sdk.Node
+	var nodesUpdatedAt string
+	if hasNodesCache {
+		nodes = nodesToSDK(nodesPayload.Nodes)
+		nodesUpdatedAt = nodesPayload.UpdatedAt
+	}
+
+	plansPayload, hasPlansCache := parsePlansCacheRaw(get(kvKeyPlansCache))
+	var plans []sdk.Plan
+	var plansUpdatedAt string
+	var plansErr error
+	if hasPlansCache {
+		plans = plansPayload.Plans
+		plansUpdatedAt = plansPayload.UpdatedAt
+	} else {
+		// Plans lookup is a local SQLite query; seed cache once on initial admin open if empty.
+		plans, plansErr = RefreshPlansCache()
+		if plansErr == nil {
+			plansUpdatedAt = nowUTC().Format("2006-01-02 15:04:05 UTC")
+			hasPlansCache = true
+		}
+	}
+
+	return &AdminPageSnapshot{
+		EffectiveCfg:    effCfg,
+		Gateways:        parseGatewaysFromRaw(effCfg, defGwRaw, hasDefGw, extGwRaw, hasExtGw),
+		States:          states,
+		Tiers:           parsePlanTiersRaw(get(kvKeyPlanTiers)),
+		Pools:           parseIPPoolsRaw(effCfg, poolsRaw, hasPools),
+		HealthMap:       parseHealthMapRaw(hmRaw, hasHm, legRaw, hasLeg),
+		AuditLogs:       parseAuditLogsRaw(get(kvKeyAuditLog)),
+		ReconcileReport: parseReconcileReportRaw(get(kvKeySyncCache)),
+		DNSAuditCfg:     parseDNSAuditConfigRaw(get(kvKeyDNSAuditCfg)),
+		DNSAuditState:   parseDNSAuditStateRaw(get(kvKeyDNSAuditState)),
+		DNSAuditAlerts:  parseDNSAuditAlertsRaw(get(kvKeyDNSAuditAlert)),
+		Compliance:      parseComplianceConfigRaw(get(kvKeyCompliance)),
+		Nodes:           nodes,
+		NodesUpdatedAt:  nodesUpdatedAt,
+		NodesCached:     hasNodesCache,
+		Plans:           plans,
+		PlansUpdatedAt:  plansUpdatedAt,
+		PlansCached:     hasPlansCache,
+		PlansErr:        plansErr,
+	}
 }

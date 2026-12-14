@@ -688,25 +688,75 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 			msg = fmt.Sprintf("已清理 %d 条历史已处理告警", removed)
 		}
 		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "info", Text: msg}, "dns audit clear acked")
+
+	case "sync_nodes":
+		nodes, err := RefreshNodesCache()
+		if err != nil {
+			return &sdk.Response{UserError: "同步计算节点失败：" + err.Error()}
+		}
+		msg := fmt.Sprintf("已同步 %d 个计算节点至本地缓存", len(nodes))
+		appendAuditLog(staffLabel, "", "", "同步计算节点", msg, "info")
+		return renderAdminPage(cfg, "gateways", searchQuery, &sdk.Notice{Tone: "success", Text: msg}, "sync nodes")
+
+	case "sync_plans":
+		plans, err := RefreshPlansCache()
+		if err != nil {
+			return &sdk.Response{UserError: "同步套餐目录失败：" + err.Error()}
+		}
+		msg := fmt.Sprintf("已同步 %d 个产品套餐至本地缓存", len(plans))
+		appendAuditLog(staffLabel, "", "", "同步套餐目录", msg, "info")
+		return renderAdminPage(cfg, "plans", searchQuery, &sdk.Notice{Tone: "success", Text: msg}, "sync plans")
+
+	case "compliance_save":
+		cur := loadComplianceConfig()
+		mode := TrimInput(req.Input, "require_mode")
+		if mode == "" {
+			mode = cur.RequireMode
+		}
+		enabled := mode != complianceModeOff
+		if strings.EqualFold(TrimInput(req.Input, "enabled"), "false") {
+			enabled = false
+			mode = complianceModeOff
+		}
+		title := cur.Title
+		if v, ok := req.Input["title"]; ok {
+			title = v
+		}
+		content := cur.Content
+		if v, ok := req.Input["content"]; ok {
+			content = v
+		}
+		cbLabel := cur.CheckboxLabel
+		if v, ok := req.Input["checkbox_label"]; ok {
+			cbLabel = v
+		}
+		next := normalizeComplianceConfig(ComplianceConfig{
+			Enabled:       enabled,
+			Title:         title,
+			Content:       content,
+			CheckboxLabel: cbLabel,
+			RequireMode:   mode,
+		})
+		if err := saveComplianceConfig(next); err != nil {
+			return &sdk.Response{UserError: "保存合规协议配置失败：" + err.Error()}
+		}
+		appendAuditLog(staffLabel, "", "", "更新合规协议", complianceModeLabel(next)+" · 版本 "+next.Version, "info")
+		return renderAdminPage(cfg, "overview", searchQuery, &sdk.Notice{Tone: "success", Text: "已保存端口映射合规使用承诺配置，规则版本 " + next.Version}, "compliance save")
 	}
 
 	return renderAdminPage(cfg, "overview", searchQuery, nil, "")
 }
 
 func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.Notice, audit string) *sdk.Response {
-	cfg = effectiveSettingsWithDefaultQuota(cfg)
-	gws := loadAllGateways(cfg)
-	states, _ := loadAllServiceStates()
-	tiers := loadPlanTiers()
-	pools := loadIPPools(cfg)
-	healthMap := loadHealthMap()
-
-	if len(healthMap) == 0 && len(gws) > 0 && gws[0].ReadyForAPI() == nil {
-		RunGatewayHealthCheck(cfg, &gws[0])
-		healthMap = loadHealthMap()
-	}
-
-	nodes, _ := host.Nodes()
+	snap := loadAdminPageSnapshot(cfg)
+	cfg = snap.EffectiveCfg
+	gws := snap.Gateways
+	states := snap.States
+	tiers := snap.Tiers
+	pools := snap.Pools
+	healthMap := snap.HealthMap
+	nodes := snap.Nodes
+	usedByIP := BuildUsedPortsByIPFromStates(states)
 	unallowedURLs := UnallowedGatewayURLs(cfg, gws)
 
 	totalSlots, totalMapped, totalWhitelist := 0, 0, 0
@@ -770,9 +820,9 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 		allPoolIPs[emptyFallback(p.GatewayID, "default")+":"+p.IP] = true
 	}
 
-	auditCfg := loadDNSAuditConfig()
-	auditState := loadDNSAuditState()
-	auditAlerts := loadDNSAuditAlerts()
+	auditCfg := snap.DNSAuditCfg
+	auditState := snap.DNSAuditState
+	auditAlerts := snap.DNSAuditAlerts
 	openAlerts := countOpenAuditAlerts(auditAlerts)
 
 	auditMetricVal := "已启用 · 0 告警"
@@ -791,6 +841,11 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 		auditTabBadge = strconv.Itoa(openAlerts)
 	}
 
+	nodeSub := fmt.Sprintf("在线 %d 台 · 计算节点 %d 个", onlineGw, len(nodes))
+	if !snap.NodesCached {
+		nodeSub = fmt.Sprintf("在线 %d 台 · 节点缓存待同步", onlineGw)
+	}
+
 	hero := &sdk.HeroSpec{
 		Icon:        "Shield",
 		Eyebrow:     "多区域网关调度",
@@ -802,7 +857,7 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 			{
 				Label: "网关集群",
 				Value: fmt.Sprintf("%d 台节点", len(gws)),
-				Sub:   fmt.Sprintf("在线 %d 台 · 计算节点 %d 个", onlineGw, len(nodes)),
+				Sub:   nodeSub,
 				Tone:  boolTone(len(unallowedURLs) == 0 && readyGw > 0),
 			},
 			{
@@ -865,7 +920,7 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 						ID:     "overview",
 						Label:  "概览与审计",
 						Icon:   "CheckCircle",
-						Blocks: buildAdminOverviewTab(cfg, gws, healthMap, nodes, unallowedURLs, auditAlerts),
+						Blocks: buildAdminOverviewTab(cfg, gws, healthMap, nodes, unallowedURLs, auditAlerts, snap.Compliance, snap.AuditLogs),
 					},
 					{
 						ID:     "dns_audit",
@@ -879,28 +934,28 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 						Label:  "网关节点",
 						Icon:   "Server",
 						Badge:  strconv.Itoa(len(gws)),
-						Blocks: buildAdminGatewaysTab(cfg, gws, healthMap, states, nodes, unallowedURLs),
+						Blocks: buildAdminGatewaysTab(cfg, gws, healthMap, states, nodes, snap.NodesCached, snap.NodesUpdatedAt, unallowedURLs),
 					},
 					{
 						ID:     "plans",
 						Label:  "套餐配额",
 						Icon:   "Grid",
 						Badge:  strconv.Itoa(len(tiers) + len(cfg.StandardPlans) + len(cfg.ProPlans)),
-						Blocks: buildAdminPlansTab(cfg, gws, tiers, pools),
+						Blocks: buildAdminPlansTab(cfg, gws, tiers, pools, snap.Plans, snap.PlansErr, snap.PlansUpdatedAt),
 					},
 					{
 						ID:     "ledger",
 						Label:  "实例台账",
 						Icon:   "List",
 						Badge:  strconv.Itoa(totalSlots),
-						Blocks: buildAdminLedgerTab(cfg, gws, states, searchQuery),
+						Blocks: buildAdminLedgerTab(cfg, gws, states, searchQuery, snap.ReconcileReport),
 					},
 					{
 						ID:     "pools",
 						Label:  "公网地址池",
 						Icon:   "Globe",
 						Badge:  strconv.Itoa(len(allPoolIPs)),
-						Blocks: buildAdminPoolsTab(cfg, gws, pools),
+						Blocks: buildAdminPoolsTab(cfg, gws, pools, usedByIP),
 					},
 				},
 			},
@@ -1234,7 +1289,7 @@ func buildAdminDNSAuditTab(cfg *Settings, auditCfg DNSAuditConfig, state DNSAudi
 	return blocks
 }
 
-func buildAdminOverviewTab(cfg *Settings, gws []FortiGateway, healthMap map[string]*FortiHealthSnapshot, nodes []sdk.Node, unallowedURLs []string, auditAlerts []DNSAuditAlert) []sdk.Block {
+func buildAdminOverviewTab(cfg *Settings, gws []FortiGateway, healthMap map[string]*FortiHealthSnapshot, nodes []sdk.Node, unallowedURLs []string, auditAlerts []DNSAuditAlert, cc ComplianceConfig, audits []AuditLogItem) []sdk.Block {
 	var blocks []sdk.Block
 	if openCnt := countOpenAuditAlerts(auditAlerts); openCnt > 0 {
 		latest := auditAlerts[0]
@@ -1315,7 +1370,65 @@ func buildAdminOverviewTab(cfg *Settings, gws []FortiGateway, healthMap map[stri
 		Rows:    clusterRows,
 	})
 
-	audits := loadAuditLogs()
+	compText := fmt.Sprintf("合规使用承诺：%s · %s", complianceModeLabel(cc), cc.Title)
+	if cc.UpdatedAt != "" {
+		compText += " · 更新于 " + cc.UpdatedAt
+	}
+	blocks = append(blocks, sdk.Block{
+		Type: "actions",
+		Text: compText,
+		Buttons: []sdk.Button{
+			{
+				Label:  "配置合规协议",
+				Action: "compliance_save",
+				Style:  "secondary",
+				Modal: &sdk.ModalSpec{
+					Title:       "配置端口映射合规使用承诺",
+					Description: "客户在用户侧添加或修改端口映射时，系统将展示以下承诺书并要求勾选确认。",
+					SubmitLabel: "保存合规协议",
+					Fields: []sdk.FormField{
+						{
+							Key:      "require_mode",
+							Label:    "签署触发策略",
+							Type:     "select",
+							Value:    cc.RequireMode,
+							Required: true,
+							Options: []sdk.SelectOption{
+								{Value: complianceModeEveryBind, Label: "每次新增或修改均需签署"},
+								{Value: complianceModeFirstPerService, Label: "每实例首次配置签署，协议变更后重签"},
+								{Value: complianceModeOff, Label: "停用合规承诺弹窗"},
+							},
+						},
+						{
+							Key:         "title",
+							Label:       "承诺书标题",
+							Type:        "text",
+							Value:       cc.Title,
+							Required:    true,
+							Placeholder: "例如：端口映射合规使用承诺书",
+						},
+						{
+							Key:         "content",
+							Label:       "合规承诺正文",
+							Type:        "textarea",
+							Value:       cc.Content,
+							Required:    true,
+							Placeholder: "请输入禁止违法用途与安全责任条款",
+						},
+						{
+							Key:         "checkbox_label",
+							Label:       "确认栏标题",
+							Type:        "text",
+							Value:       cc.CheckboxLabel,
+							Required:    true,
+							Placeholder: "例如：合规承诺确认",
+						},
+					},
+				},
+			},
+		},
+	})
+
 	if len(audits) > 0 {
 		limit := len(audits)
 		if limit > 25 {
@@ -1351,8 +1464,17 @@ func buildAdminOverviewTab(cfg *Settings, gws []FortiGateway, healthMap map[stri
 	return blocks
 }
 
-func buildAdminGatewaysTab(cfg *Settings, gws []FortiGateway, healthMap map[string]*FortiHealthSnapshot, states []*ServiceNATState, nodes []sdk.Node, unallowedURLs []string) []sdk.Block {
+func buildAdminGatewaysTab(cfg *Settings, gws []FortiGateway, healthMap map[string]*FortiHealthSnapshot, states []*ServiceNATState, nodes []sdk.Node, nodesCached bool, nodesUpdatedAt string, unallowedURLs []string) []sdk.Block {
 	var blocks []sdk.Block
+
+	if !nodesCached {
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "info",
+			Title: "计算节点缓存尚未完成首次预热",
+			Text:  "为消除页面加载阻塞，计算节点列表改由后台定时同步；如需立即绑定指定节点，请点击下方同步计算节点按钮。",
+		})
+	}
 
 	if len(unallowedURLs) > 0 {
 		copyVal := MissingExtraURLCSV(cfg, gws)
@@ -1386,8 +1508,13 @@ func buildAdminGatewaysTab(cfg *Settings, gws []FortiGateway, healthMap map[stri
 		nodeNames[n.ID] = n.Name
 	}
 
+	nodeActionText := "计算节点清单由后台定期缓存"
+	if nodesUpdatedAt != "" {
+		nodeActionText = "计算节点最近同步：" + nodesUpdatedAt
+	}
 	blocks = append(blocks, sdk.Block{
 		Type: "actions",
+		Text: nodeActionText,
 		Buttons: []sdk.Button{
 			{
 				Label:  "新增网关节点",
@@ -1400,6 +1527,11 @@ func buildAdminGatewaysTab(cfg *Settings, gws []FortiGateway, healthMap map[stri
 				Action: "health_check_all",
 				Style:  "secondary",
 				Values: map[string]string{"tab": "gateways"},
+			},
+			{
+				Label:  "同步计算节点",
+				Action: "sync_nodes",
+				Style:  "secondary",
 			},
 		},
 	})
@@ -1681,12 +1813,16 @@ func formatGatewayBindingSummary(gw *FortiGateway, nodeNames map[string]string) 
 	return strings.Join(parts, " · ")
 }
 
-func buildAdminPlansTab(cfg *Settings, gws []FortiGateway, tiers map[string]PlanTierRule, pools []PublicIPPool) []sdk.Block {
+func buildAdminPlansTab(cfg *Settings, gws []FortiGateway, tiers map[string]PlanTierRule, pools []PublicIPPool, plans []sdk.Plan, plansErr error, plansUpdatedAt string) []sdk.Block {
 	var blocks []sdk.Block
 
+	planActionText := fmt.Sprintf("未单独配置的套餐当前按默认档位 %d 端口、%d 白名单分配。", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota)
+	if plansUpdatedAt != "" {
+		planActionText = fmt.Sprintf("未单独配置的套餐按默认 %d 端口、%d 白名单分配 · 套餐同步于 %s", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota, plansUpdatedAt)
+	}
 	blocks = append(blocks, sdk.Block{
 		Type: "actions",
-		Text: fmt.Sprintf("未单独配置的套餐当前按默认档位 %d 端口、%d 白名单分配。", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota),
+		Text: planActionText,
 		Buttons: []sdk.Button{
 			{
 				Label:  "设置默认配额",
@@ -1702,16 +1838,20 @@ func buildAdminPlansTab(cfg *Settings, gws []FortiGateway, tiers map[string]Plan
 					},
 				},
 			},
+			{
+				Label:  "同步套餐目录",
+				Action: "sync_plans",
+				Style:  "secondary",
+			},
 		},
 	})
 
-	plans, err := host.Plans()
-	if err != nil {
+	if plansErr != nil {
 		blocks = append(blocks, sdk.Block{
 			Type:  "callout",
 			Tone:  "warning",
 			Title: "读取套餐目录失败",
-			Text:  err.Error(),
+			Text:  plansErr.Error(),
 		})
 		return blocks
 	}
@@ -1887,7 +2027,7 @@ func buildAdminPlansTab(cfg *Settings, gws []FortiGateway, tiers map[string]Plan
 	return blocks
 }
 
-func buildAdminLedgerTab(cfg *Settings, gws []FortiGateway, states []*ServiceNATState, searchQuery string) []sdk.Block {
+func buildAdminLedgerTab(cfg *Settings, gws []FortiGateway, states []*ServiceNATState, searchQuery string, rep *ReconcileReport) []sdk.Block {
 	var blocks []sdk.Block
 
 	gwNames := map[string]string{}
@@ -1978,7 +2118,7 @@ func buildAdminLedgerTab(cfg *Settings, gws []FortiGateway, states []*ServiceNAT
 		Rows:    rows,
 	})
 
-	if rep := loadReconcileReport(); rep != nil {
+	if rep != nil {
 		repTone := "success"
 		if len(rep.OrphanVIPs) > 0 || len(rep.MissingVIPs) > 0 || len(rep.Warnings) > 0 {
 			repTone = "warning"
@@ -2052,7 +2192,7 @@ func buildAdminLedgerTab(cfg *Settings, gws []FortiGateway, states []*ServiceNAT
 	return blocks
 }
 
-func buildAdminPoolsTab(cfg *Settings, gws []FortiGateway, pools []PublicIPPool) []sdk.Block {
+func buildAdminPoolsTab(cfg *Settings, gws []FortiGateway, pools []PublicIPPool, usedByIP map[string]map[int]bool) []sdk.Block {
 	var blocks []sdk.Block
 
 	gwOpts := make([]sdk.SelectOption, 0, len(gws))
@@ -2138,7 +2278,7 @@ func buildAdminPoolsTab(cfg *Settings, gws []FortiGateway, pools []PublicIPPool)
 
 	rows := make([]sdk.Row, 0, len(combined))
 	for _, p := range combined {
-		used, _ := loadUsedPorts(p.IP)
+		used := usedByIP[p.IP]
 		isPrimary := p.IP == gwPrimaryIPs[p.GatewayID]
 		role := "备用入口"
 		tone := "info"

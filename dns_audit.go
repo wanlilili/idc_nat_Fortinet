@@ -182,9 +182,8 @@ func cleanAuditPatternList(items []string) []string {
 	return out
 }
 
-func loadDNSAuditConfig() DNSAuditConfig {
-	raw, ok, err := host.KVGet(kvKeyDNSAuditCfg)
-	if err != nil || !ok || raw == "" {
+func parseDNSAuditConfigRaw(raw string, ok bool) DNSAuditConfig {
+	if !ok || raw == "" {
 		return defaultDNSAuditConfig()
 	}
 	var c DNSAuditConfig
@@ -192,6 +191,14 @@ func loadDNSAuditConfig() DNSAuditConfig {
 		return defaultDNSAuditConfig()
 	}
 	return normalizeDNSAuditConfig(c)
+}
+
+func loadDNSAuditConfig() DNSAuditConfig {
+	raw, ok, err := host.KVGet(kvKeyDNSAuditCfg)
+	if err != nil {
+		return defaultDNSAuditConfig()
+	}
+	return parseDNSAuditConfigRaw(raw, ok)
 }
 
 func saveDNSAuditConfig(c DNSAuditConfig) error {
@@ -204,16 +211,14 @@ func saveDNSAuditConfig(c DNSAuditConfig) error {
 	return host.KVSet(kvKeyDNSAuditCfg, string(b))
 }
 
-func loadDNSAuditState() DNSAuditRuntimeState {
+func parseDNSAuditStateRaw(raw string, ok bool) DNSAuditRuntimeState {
 	st := DNSAuditRuntimeState{
 		GatewayCursors:  map[string]GatewayLogCursor{},
 		LastNotifyByKey: map[string]int64{},
 	}
-	raw, ok, err := host.KVGet(kvKeyDNSAuditState)
-	if err != nil || !ok || raw == "" {
-		return st
+	if ok && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &st)
 	}
-	_ = json.Unmarshal([]byte(raw), &st)
 	if st.GatewayCursors == nil {
 		st.GatewayCursors = map[string]GatewayLogCursor{}
 	}
@@ -221,6 +226,14 @@ func loadDNSAuditState() DNSAuditRuntimeState {
 		st.LastNotifyByKey = map[string]int64{}
 	}
 	return st
+}
+
+func loadDNSAuditState() DNSAuditRuntimeState {
+	raw, ok, err := host.KVGet(kvKeyDNSAuditState)
+	if err != nil {
+		return parseDNSAuditStateRaw("", false)
+	}
+	return parseDNSAuditStateRaw(raw, ok)
 }
 
 func saveDNSAuditState(st DNSAuditRuntimeState) error {
@@ -237,9 +250,8 @@ func saveDNSAuditState(st DNSAuditRuntimeState) error {
 	return host.KVSet(kvKeyDNSAuditState, string(b))
 }
 
-func loadDNSAuditAlerts() []DNSAuditAlert {
-	raw, ok, err := host.KVGet(kvKeyDNSAuditAlert)
-	if err != nil || !ok || raw == "" {
+func parseDNSAuditAlertsRaw(raw string, ok bool) []DNSAuditAlert {
+	if !ok || raw == "" {
 		return nil
 	}
 	var out []DNSAuditAlert
@@ -247,6 +259,14 @@ func loadDNSAuditAlerts() []DNSAuditAlert {
 		return nil
 	}
 	return out
+}
+
+func loadDNSAuditAlerts() []DNSAuditAlert {
+	raw, ok, err := host.KVGet(kvKeyDNSAuditAlert)
+	if err != nil {
+		return nil
+	}
+	return parseDNSAuditAlertsRaw(raw, ok)
 }
 
 func saveDNSAuditAlerts(alerts []DNSAuditAlert) error {
@@ -378,7 +398,7 @@ func buildServiceIPIndex() *ServiceIPIndex {
 	}
 
 	nodeNames := map[string]string{}
-	if nodes, err := host.Nodes(); err == nil {
+	if nodes, _, ok := loadCachedNodes(); ok {
 		for _, n := range nodes {
 			nodeNames[n.ID] = n.Name
 		}
@@ -534,12 +554,16 @@ type auditLogCandidate struct {
 
 // HandleDNSAuditTick handles scheduled background 15s ticks without tripping host circuit breaker on transient errors.
 func HandleDNSAuditTick(cfg *Settings) *sdk.Response {
+	nowUnix := nowUTC().Unix()
+	RefreshNodesCacheIfStale(nowUnix)
 	res, err := RunDNSAuditScan(cfg, false)
 	if err != nil {
 		host.Log("warn", "dns audit tick error: "+err.Error())
 	} else if res != nil && len(res.Errors) > 0 {
 		host.Log("warn", "dns audit scan partial errors: "+strings.Join(res.Errors, "; "))
 	}
+	RefreshPlansCacheIfStale(nowUnix)
+	RefreshHealthCacheIfStale(cfg, nowUnix)
 	return &sdk.Response{}
 }
 

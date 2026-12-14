@@ -347,20 +347,39 @@ func (fg *mockFortiGate) HandleHTTP(method, rawURL string, headers map[string]st
 // ---- In-Memory Fake Host ---------------------------------------------------
 
 type fakeHost struct {
-	mu          sync.Mutex
-	kv          map[string]string
-	locks       map[string]string
-	services    map[string]*sdk.Service
-	nodes       []sdk.Node
-	plans       []sdk.Plan
-	audits      []string
-	logs        []string
-	notifies    []recordedNotify
-	notifyErr   error
-	webhooks    []recordedWebhook
-	webhookFail bool
-	fg          *mockFortiGate
-	fgs         map[string]*mockFortiGate
+	mu              sync.Mutex
+	kv              map[string]string
+	locks           map[string]string
+	services        map[string]*sdk.Service
+	nodes           []sdk.Node
+	plans           []sdk.Plan
+	audits          []string
+	logs            []string
+	notifies        []recordedNotify
+	notifyErr       error
+	webhooks        []recordedWebhook
+	webhookFail     bool
+	fg              *mockFortiGate
+	fgs             map[string]*mockFortiGate
+	httpCalls       int
+	nodesCalls      int
+	plansCalls      int
+	kvGetCalls      int
+	kvListCalls     int
+	portKVListCalls int
+	kvBatchCalls    int
+}
+
+func (f *fakeHost) resetCounts() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.httpCalls = 0
+	f.nodesCalls = 0
+	f.plansCalls = 0
+	f.kvGetCalls = 0
+	f.kvListCalls = 0
+	f.portKVListCalls = 0
+	f.kvBatchCalls = 0
 }
 
 func newFakeHost() *fakeHost {
@@ -374,6 +393,9 @@ func newFakeHost() *fakeHost {
 }
 
 func (f *fakeHost) HTTP(method, rawURL string, headers map[string]string, body, _ string, _ int) (int, string, error) {
+	f.mu.Lock()
+	f.httpCalls++
+	f.mu.Unlock()
 	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
 		hl := strings.ToLower(u.Hostname())
 		if target, ok := f.fgs[hl]; ok {
@@ -396,6 +418,7 @@ func (f *fakeHost) HTTP(method, rawURL string, headers map[string]string, body, 
 func (f *fakeHost) KVGet(key string) (string, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.kvGetCalls++
 	v, ok := f.kv[key]
 	return v, ok, nil
 }
@@ -417,6 +440,10 @@ func (f *fakeHost) KVDelete(key string) error {
 func (f *fakeHost) KVList(prefix string) ([]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.kvListCalls++
+	if strings.HasPrefix(prefix, kvPortPrefix) {
+		f.portKVListCalls++
+	}
 	var keys []string
 	for k := range f.kv {
 		if strings.HasPrefix(k, prefix) {
@@ -430,6 +457,7 @@ func (f *fakeHost) KVList(prefix string) ([]string, error) {
 func (f *fakeHost) KVBatchGet(keys []string) (map[string]string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.kvBatchCalls++
 	out := map[string]string{}
 	for _, k := range keys {
 		if v, ok := f.kv[k]; ok {
@@ -482,8 +510,20 @@ func (f *fakeHost) Services(query string, limit, offset int) ([]sdk.Service, int
 	return out, len(out), nil
 }
 
-func (f *fakeHost) Nodes() ([]sdk.Node, error) { return f.nodes, nil }
-func (f *fakeHost) Plans() ([]sdk.Plan, error) { return f.plans, nil }
+func (f *fakeHost) Nodes() ([]sdk.Node, error) {
+	f.mu.Lock()
+	f.nodesCalls++
+	out := f.nodes
+	f.mu.Unlock()
+	return out, nil
+}
+func (f *fakeHost) Plans() ([]sdk.Plan, error) {
+	f.mu.Lock()
+	f.plansCalls++
+	out := f.plans
+	f.mu.Unlock()
+	return out, nil
+}
 
 func (f *fakeHost) Audit(action, targetType, targetID, detail, result string) {
 	f.mu.Lock()
@@ -588,11 +628,11 @@ func TestManifestJSONStrict(t *testing.T) {
 	if err := dec.Decode(&m); err != nil {
 		t.Fatalf("plugin.json failed strict decoding: %v", err)
 	}
-	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.4.0" {
+	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.5.0" {
 		t.Fatalf("unexpected id/abi/version: %+v", m)
 	}
 	if len(m.Config) != 9 {
-		t.Fatalf("expected v1.4.0 manifest with 9 config fields, got %d", len(m.Config))
+		t.Fatalf("expected v1.5.0 manifest with 9 config fields, got %d", len(m.Config))
 	}
 	hasExtraURLs := false
 	hasAuditWebhook := false
@@ -787,7 +827,7 @@ func TestClient_BindEditUnbind_StrictExternalPortLock_And_Port65535(t *testing.T
 		Config:  cfg,
 		Service: svc,
 		Actor:   sdk.Actor{Type: "customer", ID: "u-1"},
-		Input:   map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "remark": "SSH"},
+		Input:   map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "remark": "SSH", "agree_compliance": "true"},
 	})
 	if rBind.UserError != "" {
 		t.Fatalf("slot_bind failed: %s", rBind.UserError)
@@ -806,7 +846,7 @@ func TestClient_BindEditUnbind_StrictExternalPortLock_And_Port65535(t *testing.T
 	rDual := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp_udp", "int_port": "25565", "remark": "MC"},
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp_udp", "int_port": "25565", "remark": "MC", "agree_compliance": "true"},
 	})
 	if rDual.UserError != "" {
 		t.Fatalf("protocol upgrade tcp->tcp_udp failed: %s", rDual.UserError)
@@ -819,7 +859,7 @@ func TestClient_BindEditUnbind_StrictExternalPortLock_And_Port65535(t *testing.T
 	rUDPOnly := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": slot0.ID, "protocol": "udp", "int_port": "7777", "remark": "GameUDP"},
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "udp", "int_port": "7777", "remark": "GameUDP", "agree_compliance": "true"},
 	})
 	if rUDPOnly.UserError != "" {
 		t.Fatalf("protocol change tcp_udp->udp failed: %s", rUDPOnly.UserError)
@@ -835,7 +875,7 @@ func TestClient_BindEditUnbind_StrictExternalPortLock_And_Port65535(t *testing.T
 	rTamper1 := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "ext_port": "19999"},
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "ext_port": "19999", "agree_compliance": "true"},
 	})
 	if rTamper1.UserError == "" {
 		t.Fatalf("expected customer supplying ext_port in slot_bind to be refused")
@@ -884,7 +924,7 @@ func TestClient_BindEditUnbind_StrictExternalPortLock_And_Port65535(t *testing.T
 	rBind65535 := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "443", "remark": "HTTPS"},
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "443", "remark": "HTTPS", "agree_compliance": "true"},
 	})
 	if rBind65535.UserError != "" {
 		t.Fatalf("binding external port 65535 failed (placeholder conflict?): %s", rBind65535.UserError)
@@ -902,7 +942,7 @@ func TestWhitelist_Caps_And_Blackhole(t *testing.T) {
 	handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svcStd,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": "22"},
+		Input: map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": "22", "agree_compliance": "true"},
 	})
 	vipName := VIPName(svcStd.ID, st.Slots[0].ExtPort, "tcp")
 
@@ -969,7 +1009,7 @@ func TestAdminOnly_ExtPortChange_Reroll_Add_Delete(t *testing.T) {
 	handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": s0.ID, "protocol": "tcp_udp", "int_port": "8888", "remark": "App"},
+		Input: map[string]string{"slot_id": s0.ID, "protocol": "tcp_udp", "int_port": "8888", "remark": "App", "agree_compliance": "true"},
 	})
 
 	// 1. Non-staff actor calling admin_service_panel mutation MUST be blocked.
@@ -1072,7 +1112,7 @@ func TestPlanUpgrade_Reconfigured_TopsUpSlotsAndSyncsIP(t *testing.T) {
 	handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: &svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": stBefore.Slots[0].ID, "protocol": "tcp", "int_port": "22"},
+		Input: map[string]string{"slot_id": stBefore.Slots[0].ID, "protocol": "tcp", "int_port": "22", "agree_compliance": "true"},
 	})
 
 	// Upgrade plan from plan-std (5) -> plan-pro (10) and move internal IP!
@@ -1118,7 +1158,7 @@ func TestPartialRollback_OverflowBucketing_And_TerminateCleanup(t *testing.T) {
 	rFail := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp_udp", "int_port": "5000"},
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp_udp", "int_port": "5000", "agree_compliance": "true"},
 	})
 	fh.fg.failVIPProto = ""
 	if rFail.UserError == "" {
@@ -1136,7 +1176,7 @@ func TestPartialRollback_OverflowBucketing_And_TerminateCleanup(t *testing.T) {
 	rBind := handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Config: cfg, Service: svc,
 		Actor: sdk.Actor{Type: "customer", ID: "u-1"},
-		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "80"},
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "80", "agree_compliance": "true"},
 	})
 	if rBind.UserError != "" {
 		t.Fatalf("bind with overflow bucket failed: %s", rBind.UserError)
@@ -1550,7 +1590,7 @@ func TestMultiGateway_Routing_Isolation_And_TokenAuth(t *testing.T) {
 			Actor:   sdk.Actor{Type: "customer", ID: uid},
 			Service: svc,
 			Config:  cfgMap,
-			Input:   map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": intPort, "remark": "web"},
+			Input:   map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": intPort, "remark": "web", "agree_compliance": "true"},
 		})
 		if r.UserError != "" {
 			t.Fatalf("bind %s failed: %s", svc.ID, r.UserError)
@@ -1580,7 +1620,7 @@ func TestMultiGateway_Routing_Isolation_And_TokenAuth(t *testing.T) {
 		Actor:   sdk.Actor{Type: "customer", ID: "u-hk"},
 		Service: svcHK,
 		Config:  cfgMap,
-		Input:   map[string]string{"slot_id": stHK.Slots[1].ID, "protocol": "tcp", "int_port": "443"},
+		Input:   map[string]string{"slot_id": stHK.Slots[1].ID, "protocol": "tcp", "int_port": "443", "agree_compliance": "true"},
 	})
 	if !strings.Contains(hkBadBind.UserError, "401") {
 		t.Fatalf("expected 401 error with wrong HK token, got %q", hkBadBind.UserError)
@@ -1826,7 +1866,7 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 	_ = handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
 		Service: svcStd, Config: cfgMap,
-		Input: map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": "22", "remark": "SSH 远程"},
+		Input: map[string]string{"slot_id": st.Slots[0].ID, "protocol": "tcp", "int_port": "22", "remark": "SSH 远程", "agree_compliance": "true"},
 	})
 	_ = handle(&sdk.Request{
 		Kind: sdk.KindClientPanel, Action: "wl_add", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
@@ -2286,4 +2326,348 @@ func mustParseSettings(t *testing.T, raw map[string]string) *Settings {
 		t.Fatalf("parseSettings: %v", err)
 	}
 	return effectiveSettingsWithDefaultQuota(s)
+}
+
+func TestAdminPage_FastRender_ZeroBlockingRPCs(t *testing.T) {
+	fh := setupEnv(t)
+	fh.nodes = []sdk.Node{
+		{ID: "node-1", Name: "pve-cn-01", Location: "CN"},
+		{ID: "node-2", Name: "pve-hk-01", Location: "HK"},
+	}
+	fh.plans = []sdk.Plan{
+		{ID: "plan-std", Name: "基础 KVM 套餐", CPUCores: 2, MemoryMB: 2048, DiskGB: 40, Location: "CN", Active: true},
+		{ID: "plan-pro", Name: "高阶 KVM 套餐", CPUCores: 4, MemoryMB: 4096, DiskGB: 80, Location: "CN", Active: true},
+	}
+
+	cfg := baseTestConfig()
+	svcStd := fh.services["11111111-2222-3333-4444-555555555555"]
+	svcPro := fh.services["aaaa1111-2222-3333-4444-555555555555"]
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventServiceProvisioned}, Service: svcStd, Config: cfg})
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventServiceProvisioned}, Service: svcPro, Config: cfg})
+
+	// 1. Cold admin render (before any cache or pool_add): MUST make 0 host.Nodes(), 0 FortiGate HTTP calls, 0 port: KVList calls.
+	// Plans cache misses once and auto-populates obs:plans_cache for subsequent renders.
+	fh.resetCounts()
+	coldResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfg, Input: map[string]string{"tab": "gateways"},
+	})
+	assertUIContract(t, coldResp)
+	if fh.nodesCalls != 0 || fh.httpCalls != 0 || fh.portKVListCalls != 0 {
+		t.Fatalf("cold admin render must perform zero blocking RPCs or N+1 port scans: nodes=%d http=%d portKVList=%d", fh.nodesCalls, fh.httpCalls, fh.portKVListCalls)
+	}
+	if fh.plansCalls != 1 {
+		t.Fatalf("expected 1 cold-miss host.Plans call, got %d", fh.plansCalls)
+	}
+	if !strings.Contains(strings.Join(collectUIStrings(coldResp), "\n"), "同步计算节点") {
+		t.Fatalf("expected gateways tab to offer sync_nodes button")
+	}
+
+	_ = handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "pool_add", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfg, Input: map[string]string{"ip": "123.129.211.234", "note": "备用入口"},
+	})
+
+	// 2. Warm render across ALL 6 tabs: zero Nodes, zero Plans, zero HTTP, zero N+1 port KVList, single KVBatchGet per render!
+	fh.resetCounts()
+	var poolsTabResp *sdk.Response
+	for _, tab := range []string{"overview", "dns_audit", "gateways", "plans", "ledger", "pools"} {
+		r := handle(&sdk.Request{
+			Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+			Config: cfg, Input: map[string]string{"tab": tab},
+		})
+		assertUIContract(t, r)
+		if tab == "pools" {
+			poolsTabResp = r
+		}
+	}
+	if fh.nodesCalls != 0 || fh.plansCalls != 0 || fh.httpCalls != 0 || fh.portKVListCalls != 0 {
+		t.Fatalf("warm multi-tab admin renders must execute 0 slow RPCs: nodes=%d plans=%d http=%d portList=%d", fh.nodesCalls, fh.plansCalls, fh.httpCalls, fh.portKVListCalls)
+	}
+	if fh.kvBatchCalls != 12 { // 6 renders * (1 admin snapshot batch + 1 service states batch)
+		t.Fatalf("expected 2 KVBatchGet calls per render (12 across 6 tabs), got %d", fh.kvBatchCalls)
+	}
+	if !strings.Contains(strings.Join(collectUIStrings(poolsTabResp), "\n"), "已用 15 端口") {
+		t.Fatalf("expected pools tab O(1) port usage count to reflect 5+10=15 ports")
+	}
+
+	// 3. Explicit sync_nodes & sync_plans actions (+ non-staff RBAC refusal).
+	denyNodes := handle(&sdk.Request{Kind: sdk.KindAdminPage, Action: "sync_nodes", Actor: sdk.Actor{Type: "customer", ID: "u-1"}, Config: cfg})
+	denyPlans := handle(&sdk.Request{Kind: sdk.KindAdminPage, Action: "sync_plans", Actor: sdk.Actor{Type: "customer", ID: "u-1"}, Config: cfg})
+	if denyNodes.UserError == "" || denyPlans.UserError == "" {
+		t.Fatalf("expected non-staff sync actions to be denied")
+	}
+	fh.resetCounts()
+	snResp := handle(&sdk.Request{Kind: sdk.KindAdminPage, Action: "sync_nodes", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"}, Config: cfg})
+	spResp := handle(&sdk.Request{Kind: sdk.KindAdminPage, Action: "sync_plans", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"}, Config: cfg})
+	assertUIContract(t, snResp)
+	assertUIContract(t, spResp)
+	if fh.nodesCalls != 1 || fh.plansCalls != 1 {
+		t.Fatalf("expected 1 Nodes + 1 Plans call for manual sync, got nodes=%d plans=%d", fh.nodesCalls, fh.plansCalls)
+	}
+
+	// 4. EventTick background cache warmup & TTL throttling (nodes 30m, plans 10m, health 5m).
+	oldNow := nowUTC
+	fixedNow := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	nowUTC = func() time.Time { return fixedNow }
+	defer func() { nowUTC = oldNow }()
+
+	_ = saveDNSAuditConfig(DNSAuditConfig{Enabled: false})
+	_ = host.KVDelete(kvKeyNodesCache)
+	_ = host.KVDelete(kvKeyPlansCache)
+	_ = host.KVDelete(kvKeyHealthTickAt)
+	_ = host.KVDelete(kvKeyHealthMap)
+	_ = host.KVDelete(kvKeyHealth)
+
+	fh.resetCounts()
+	t1 := handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if t1.Error != "" {
+		t.Fatalf("tick1 failed: %s", t1.Error)
+	}
+	if fh.nodesCalls != 1 || fh.plansCalls != 1 || fh.httpCalls == 0 {
+		t.Fatalf("expected initial tick to warm nodes, plans, and health: nodes=%d plans=%d http=%d", fh.nodesCalls, fh.plansCalls, fh.httpCalls)
+	}
+
+	// +2m: all within TTL -> 0 refreshes
+	fixedNow = fixedNow.Add(2 * time.Minute)
+	fh.resetCounts()
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if fh.nodesCalls != 0 || fh.plansCalls != 0 || fh.httpCalls != 0 {
+		t.Fatalf("expected +2m tick to skip all fresh caches, got nodes=%d plans=%d http=%d", fh.nodesCalls, fh.plansCalls, fh.httpCalls)
+	}
+
+	// +6m total (+8m): health (5m TTL) expires; nodes (30m) & plans (10m) stay cached!
+	fixedNow = fixedNow.Add(6 * time.Minute)
+	fh.resetCounts()
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if fh.nodesCalls != 0 || fh.plansCalls != 0 || fh.httpCalls == 0 {
+		t.Fatalf("expected +8m tick to refresh health only, got nodes=%d plans=%d http=%d", fh.nodesCalls, fh.plansCalls, fh.httpCalls)
+	}
+
+	// +5m total (+13m): plans (10m TTL) expires; nodes (30m) stays cached!
+	fixedNow = fixedNow.Add(5 * time.Minute)
+	fh.resetCounts()
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if fh.nodesCalls != 0 || fh.plansCalls != 1 {
+		t.Fatalf("expected +13m tick to refresh plans only, got nodes=%d plans=%d", fh.nodesCalls, fh.plansCalls)
+	}
+
+	// +20m total (+33m): nodes (30m TTL) expires!
+	fixedNow = fixedNow.Add(20 * time.Minute)
+	fh.resetCounts()
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if fh.nodesCalls != 1 {
+		t.Fatalf("expected +33m tick to refresh nodes cache, got nodes=%d", fh.nodesCalls)
+	}
+}
+
+func TestClient_ComplianceAgreement_CustomCopy_And_Enforcement(t *testing.T) {
+	fh := setupEnv(t)
+	cfg := baseTestConfig()
+	svc := fh.services["11111111-2222-3333-4444-555555555555"]
+	svcPro := fh.services["aaaa1111-2222-3333-4444-555555555555"]
+
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventServiceProvisioned}, Service: svc, Config: cfg})
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventServiceProvisioned}, Service: svcPro, Config: cfg})
+	st0, _, _ := loadServiceState(svc.ID)
+	slot0 := st0.Slots[0]
+	slot1 := st0.Slots[1]
+
+	// Helper to locate bind & quick-fill modal fields on ports tab.
+	inspectClientModals := func(targetSvc *sdk.Service) (bindBtn sdk.Button, quickMenu []sdk.Button) {
+		resp := handle(&sdk.Request{
+			Kind: sdk.KindClientPanel, Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+			Service: targetSvc, Config: cfg, Input: map[string]string{"tab": "ports"},
+		})
+		assertUIContract(t, resp)
+		row := resp.Blocks[1].Tabs[0].Blocks[0].Rows[0]
+		return row.Buttons[0], row.Buttons[1].Menu
+	}
+
+	// 1. Default every_bind mode: BOTH bind modal and all 4 quick-fill presets carry required agree_compliance select.
+	bindBtn, menu := inspectClientModals(svc)
+	findField := func(fields []sdk.FormField, key string) *sdk.FormField {
+		for i := range fields {
+			if fields[i].Key == key {
+				return &fields[i]
+			}
+		}
+		return nil
+	}
+	cf := findField(bindBtn.Modal.Fields, "agree_compliance")
+	if cf == nil || cf.Type != "select" || !cf.Required || cf.Value != "" {
+		t.Fatalf("expected required select agree_compliance with empty default on bind modal, got %+v", cf)
+	}
+	if !strings.Contains(bindBtn.Modal.Description, "端口映射合规使用承诺书") {
+		t.Fatalf("expected default compliance title inside bind modal description: %q", bindBtn.Modal.Description)
+	}
+	quickCount := 0
+	for _, item := range menu {
+		if item.Action == "slot_bind" {
+			quickCount++
+			if item.Modal == nil || findField(item.Modal.Fields, "agree_compliance") == nil {
+				t.Fatalf("quick-fill preset %q bypassed compliance modal!", item.Label)
+			}
+		}
+	}
+	if quickCount != 4 {
+		t.Fatalf("expected 4 quick-fill presets gated by compliance modal, got %d", quickCount)
+	}
+
+	// 2. Customer slot_bind without agree_compliance=true MUST be rejected with 0 FortiGate HTTP calls.
+	fh.resetCounts()
+	noAgree := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22"},
+	})
+	badAgree := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "agree_compliance": "no"},
+	})
+	if noAgree.UserError == "" || badAgree.UserError == "" || fh.httpCalls != 0 {
+		t.Fatalf("expected compliance rejection with 0 FortiGate calls, noAgree=%q badAgree=%q http=%d", noAgree.UserError, badAgree.UserError, fh.httpCalls)
+	}
+
+	// 3. Valid customer agreement succeeds, stores metadata, renders in connect tab, and writes audit log.
+	okBind := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot0.ID, "protocol": "tcp", "int_port": "22", "agree_compliance": "true"},
+	})
+	if okBind.UserError != "" {
+		t.Fatalf("expected slot_bind with agree_compliance=true to succeed, got %s", okBind.UserError)
+	}
+	assertUIContract(t, okBind)
+	stAfter, _, _ := loadServiceState(svc.ID)
+	if stAfter.ComplianceAcceptedAt == "" || stAfter.ComplianceVersion == "" || stAfter.ComplianceActor != "customer:u-1" {
+		t.Fatalf("expected compliance acceptance recorded on state, got %+v", stAfter)
+	}
+	connResp := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg, Input: map[string]string{"tab": "connect"},
+	})
+	if !strings.Contains(strings.Join(collectUIStrings(connResp), "\n"), "已签署 · "+stAfter.ComplianceAcceptedAt) {
+		t.Fatalf("expected compliance acceptance status on client connect tab")
+	}
+	foundCompAudit := false
+	for _, a := range loadAuditLogs() {
+		if a.Action == "签署合规承诺" && a.ServiceID == svc.ID {
+			foundCompAudit = true
+			break
+		}
+	}
+	if !foundCompAudit {
+		t.Fatalf("expected 签署合规承诺 audit entry")
+	}
+	// Still blocked on 2nd bind in every_bind mode when missing agree_compliance!
+	bind2Block := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot1.ID, "protocol": "tcp", "int_port": "80"},
+	})
+	if bind2Block.UserError == "" {
+		t.Fatalf("expected 2nd bind in every_bind mode to still require compliance agreement")
+	}
+
+	// 4. Staff AdminServicePanel bind bypasses customer compliance prompt seamlessly.
+	staffBind := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Action: "slot_bind", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot1.ID, "protocol": "tcp", "int_port": "80"},
+	})
+	if staffBind.UserError != "" {
+		t.Fatalf("expected staff admin_service_panel bind to succeed without compliance input, got %s", staffBind.UserError)
+	}
+
+	// 5. Non-staff cannot call compliance_save; staff customization preserves copy & enforces versioned first_per_service.
+	denySave := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "compliance_save", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Config: cfg, Input: map[string]string{"require_mode": "off"},
+	})
+	if denySave.UserError == "" {
+		t.Fatalf("expected non-staff compliance_save to fail")
+	}
+
+	customSave := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "compliance_save", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfg,
+		Input: map[string]string{
+			"require_mode":   "first_per_service",
+			"title":          "数据中心合规公约",
+			"content":        "严禁未经许可穿透内网或从事违法代理（法律条款）",
+			"checkbox_label": "合规确认",
+		},
+	})
+	if customSave.UserError != "" {
+		t.Fatalf("compliance_save failed: %s", customSave.UserError)
+	}
+	assertUIContract(t, customSave)
+	ccSaved := loadComplianceConfig()
+	if ccSaved.Title != "数据中心合规公约" || !strings.Contains(ccSaved.Content, "（法律条款）") || ccSaved.Version == stAfter.ComplianceVersion {
+		t.Fatalf("unexpected saved custom compliance config: %+v", ccSaved)
+	}
+
+	// Customer prompt returns after version bump, shows custom text, and once accepted skips 2nd bind on same VM!
+	customBindBtn, _ := inspectClientModals(svc)
+	if !strings.Contains(customBindBtn.Modal.Description, "数据中心合规公约") {
+		t.Fatalf("expected updated compliance title in client modal: %q", customBindBtn.Modal.Description)
+	}
+	needReSign := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot1.ID, "protocol": "tcp", "int_port": "8080"},
+	})
+	if needReSign.UserError == "" {
+		t.Fatalf("expected version change to require re-signing in first_per_service mode")
+	}
+	reSigned := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot1.ID, "protocol": "tcp", "int_port": "8080", "agree_compliance": "true"},
+	})
+	if reSigned.UserError != "" {
+		t.Fatalf("re-signing failed: %s", reSigned.UserError)
+	}
+	// Now already agreed on current version -> quick-fill SSH has nil Modal & slot_bind succeeds without agree_compliance!
+	_, menuAfter := inspectClientModals(svc)
+	for _, item := range menuAfter {
+		if item.Action == "slot_bind" && item.Modal != nil {
+			t.Fatalf("expected no modal on quick-fill preset after signing in first_per_service mode")
+		}
+	}
+	bindNoPrompt := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-1"},
+		Service: svc, Config: cfg,
+		Input: map[string]string{"slot_id": slot1.ID, "protocol": "tcp", "int_port": "8443"},
+	})
+	if bindNoPrompt.UserError != "" {
+		t.Fatalf("expected subsequent bind in first_per_service mode to succeed without re-agreeing, got %s", bindNoPrompt.UserError)
+	}
+
+	// 6. Mode "off" disables compliance requirement completely on fresh VMs.
+	offSave := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "compliance_save", Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
+		Config: cfg, Input: map[string]string{"require_mode": "off"},
+	})
+	assertUIContract(t, offSave)
+	stPro, _, _ := loadServiceState(svcPro.ID)
+	proBindBtn, proMenu := inspectClientModals(svcPro)
+	if findField(proBindBtn.Modal.Fields, "agree_compliance") != nil {
+		t.Fatalf("expected no compliance field when mode=off")
+	}
+	for _, item := range proMenu {
+		if item.Action == "slot_bind" && item.Modal != nil {
+			t.Fatalf("expected no modal on quick-fill when mode=off")
+		}
+	}
+	proBind := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Action: "slot_bind", Actor: sdk.Actor{Type: "customer", ID: "u-2"},
+		Service: svcPro, Config: cfg,
+		Input: map[string]string{"slot_id": stPro.Slots[0].ID, "protocol": "tcp", "int_port": "22"},
+	})
+	if proBind.UserError != "" {
+		t.Fatalf("expected bind to succeed in off mode, got %s", proBind.UserError)
+	}
 }
