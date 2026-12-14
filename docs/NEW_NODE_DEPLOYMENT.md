@@ -270,6 +270,10 @@ ip -6 route show | grep 113
   - `ips sensor`：
     - 出站 `idc-vm-outbound-ips`：拦截自定义高危特征（5590/2220/8427）及 `critical` 攻击，`high` 级放行记日志。
     - 入站 `idc-nat-inbound-ips`：挂接到 NAT 入站策略 20 与 IPv6 入站策略 21（`inspection-mode flow` + `ssl-ssh-profile "no-inspection"`，保护客户暴露端口免受服务器端漏洞利用同时**绝不破坏客户端口自己的 TLS 证书**）。
+- **三层防二次转发与端口池隔离**（已在首台节点实测验证）：
+  - 第 1 层 `per-ip-shaper`（`idc-vm-conn-1000`）+ `shaping-policy`（v4/v6 出站策略 1、2）：按单台 VM 独立限并发（总并发 `1000`、TCP `800`、UDP `200`），覆盖 IPv4 与公网 IPv6 双栈出口。
+  - 第 2 层 `DoS-policy` & `DoS-policy6`：`port2` 出站按单机源 IP 限并发并阻断端口扫描/洪泛（记日志可溯源）；`port1` IPv4 入站仅绑定 `nat-ext-<NAT_IP_LAST_OCTET>`（严格排除飞塔管理 IP `<FGT_MGMT_IP>`）按来访源 IP 限并发，IPv6 入站按每台 VM 独立 `/128` 目的地址限 `tcp_dst_session 1000` / `udp_dst_session 300`。
+  - 第 3 层 SNAT 端口块分配（PBA）：`pool-<NAT_IP_LAST_OCTET>` 启用 `port-block-allocation`（`block-size 128`、`num-blocks-per-user 8`、`pba-timeout 30`），单台 VM 上限 `1024` 个公网 SNAT 端口，防止单户耗尽共享公网端口池。
 
 ### 3.2 验证飞塔日志盘与 IPS 引擎就绪状态
 
@@ -278,11 +282,16 @@ get system fortiguard-service status
 get ips global
 diagnose test application ipsmonitor 1
 get system performance status
+diagnose firewall shaper per-ip-shaper list
+diagnose firewall ippool stats
+show firewall DoS-policy
+show firewall DoS-policy6
 ```
 
 预期确认：
 - `ipsmonitor 1` 显示 `engine count = 4 (+1)` 且 `1..4` 全部为 `run:1`。
 - `Memory` 使用率正常应在 `30%–45%` 区间（留足余量）。
+- `per-ip-shaper list` 显示 `idc-vm-conn-1000`（总 `1000` / TCP `800` / UDP `200`）；`ippool stats` 显示 `pool-<NAT_IP_LAST_OCTET>` 已初始化 PBA；`DoS-policy` 策略 2 仅匹配 `nat-ext-<NAT_IP_LAST_OCTET>`。
 - `execute log disk format`（若首次挂载新 100G `scsi1` 盘提示未格式化时执行，然后再检查 `diagnose sys logdisk usage`）。
 
 ---
@@ -372,6 +381,7 @@ execute api-user generate-key idc-billing
 | 6 | TLS + API 免警告连通 | 插件工作台点击 **检测全部网关** 新节点返回 `在线`，无 x509 IP SAN 报错 |
 | 7 | NAT 出入站与白名单 | 测试机开通后自动生成随机外部端口；未填同意协议被拦截；勾选同意后可绑定且仅白名单 IP 可通 |
 | 8 | 合规审计拦截联调 | 测试机内 `curl https://weibo.com` 与 `dig weixin.qq.com` 均被阻断，1 分钟内插件「域名审计」告警入库并精准显示 VMID 与服务器名 |
+| 9 | 连接数限流与 PBA 隔离 | `diagnose firewall shaper per-ip-shaper list` 含 `idc-vm-conn-1000`、`diagnose firewall ippool stats` 显示 PBA 已分配、测试机双栈出网正常且管理面不走入站 DoS 策略 |
 
 ### 7.2 高频排障速查
 
@@ -383,3 +393,4 @@ execute api-user generate-key idc-billing
 | 客户机直连测试外网能访问，但插件审计收不到日志 | 客户机 DNS 用了 DoT/DoH 或浏览器走了 QUIC HTTP/3 | 检查策略 6 是否启用阻断 `SVC-QUIC-UDP443`/`SVC-DOT-853`，确认 `log-disk` 开启 |
 | `ipsmonitor 1` 只显示部分引擎或内存高于 65% | 高并发触发保护或 `engine-count` 设置过高 | 将 `config ips global` 中 `engine-count` 从 4 下调至 `2`，确认 `fail-open enable` 开启 |
 | 修改完基线导入 Policy 20 报 `invalid vipgrp` | `vipgrp-nat-xxx` 为空无法被防火墙策略引用 | 确认导入基线中已先创建占位 VIP `idc-ph-<DIGITS>` 并加入 `vipgrp-nat-<OCTET>` |
+| 正常客户业务触及 1000 并发或 PBA 端口块上限出现丢包/限流 | 高并发短连接或游戏/API 场景超过默认阈值 | 飞塔执行 `diagnose ips anomaly list`、`diagnose ips anomaly6 list` 与 `diagnose firewall shaper per-ip-shaper list` 核对被限 IP，按需调大 `per-ip-shaper`（如 `2000`）、`DoS-policy(6)` 对应 `threshold` 或 `ippool` 的 `num-blocks-per-user`（如 `16`） |
