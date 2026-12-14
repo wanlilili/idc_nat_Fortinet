@@ -1,0 +1,1727 @@
+# ==============================================================================
+# FortiGate-VM64-KVM (FortiOS 7.4.1) 新节点标准化基线配置模板
+# 来源: 生产网关实机导出模板化 (已脱敏、含特征库与防绕过审计策略)
+#
+# 使用前请全局替换以下 11 个占位符 (保留所有前缀结构不变):
+#   <NODE_HOSTNAME>        飞塔主机名，例如 PVE-FGT-NODE2
+#   <PVE_MGMT_IP>          PVE 宿主机公网管理 IPv4，例如 198.51.100.231
+#   <PVE_MGMT_V6>          PVE 宿主机公网 IPv6 (不含 /96 掩码)，例如 2001:db8:1200:198:51:100:231:2
+#   <FGT_MGMT_IP>          飞塔 port1 公网管理 IPv4 (24位掩码内)，例如 198.51.100.232
+#   <NAT_PUBLIC_IP>        飞塔默认公网 NAT 出口/入口 IPv4，例如 198.51.100.233
+#   <NAT_IP_LAST_OCTET>    NAT 公网 IP 最后一段 (用于命名 vipgrp 与 pool)，例如 233
+#   <NAT_PUBLIC_IP_DIGITS> NAT 公网 IP 去点号纯数字 (用于插件对齐的占位 VIP 名)，例如 19851100233
+#   <UPSTREAM_V4_GW>       公网 IPv4 默认网关，例如 198.51.100.1
+#   <UPSTREAM_V6_LL_GW>    port1 对端上联 IPv6 网关 (link-local 或上游分配网关)，例如 fe80::1
+#   <V6_VM_SUBNET_113>     分配给飞塔内网口/客户的 IPv6 /113 子网，例如 2001:db8:1200:198:51:100:231:8000/113
+#   <V6_VM_GW_113>         飞塔 port2 IPv6 网关地址 (/113)，例如 2001:db8:1200:198:51:100:231:8001/113
+# ==============================================================================
+
+# ---------- 1. 系统全局、DNS 与本地硬盘日志 ----------
+config system global
+    set alias "FortiGate-VM64-KVM"
+    set gui-auto-upgrade-setup-warning disable
+    set gui-ipv6 enable
+    set hostname "<NODE_HOSTNAME>"
+    set language simch
+    set timezone 55
+end
+
+config system dns
+    set primary 223.5.5.5
+    set secondary 119.29.29.29
+end
+
+config log memory setting
+    set status enable
+end
+
+config log disk setting
+    set status enable
+end
+
+config log setting
+    set fwpolicy-implicit-log enable
+    set local-in-deny-unicast enable
+    set local-in-deny-broadcast enable
+end
+
+# ---------- 2. 接口配置 (port1=vmbr0 WAN, port2=vmbr1 LAN) ----------
+config system interface
+    edit "port1"
+        set vdom "root"
+        set ip <FGT_MGMT_IP> 255.255.255.0
+        set allowaccess ping https ssh
+        set type physical
+        config ipv6
+            set icmp6-send-redirect disable
+        end
+    next
+    edit "port2"
+        set vdom "root"
+        set ip 100.64.100.1 255.255.252.0
+        set allowaccess ping
+        set type physical
+        set device-identification enable
+        set lldp-transmission enable
+        set role lan
+        config ipv6
+            set ip6-address <V6_VM_GW_113>
+            set ip6-allowaccess ping
+            set icmp6-send-redirect disable
+        end
+    next
+end
+
+config router static
+    edit 1
+        set gateway <UPSTREAM_V4_GW>
+        set device "port1"
+    next
+end
+
+config router static6
+    edit 1
+        set gateway <UPSTREAM_V6_LL_GW>
+        set device "port1"
+    next
+end
+
+# ---------- 3. 最小权限 API 角色与账户 (导入后用 execute api-user generate-key 生成 Token) ----------
+config system accprofile
+    edit "api-nat"
+        set sysgrp read
+        set netgrp read-write
+        set loggrp read
+        set fwgrp read-write
+    next
+end
+
+config system api-user
+    edit "idc-billing"
+        set accprofile "api-nat"
+        set vdom "root"
+    next
+end
+
+# ---------- 4. 防火墙地址对象、服务与 NAT 基础对象 ----------
+config firewall address
+    edit "lan-nat-22"
+        set comment "vmbr1 NAT internal subnet"
+        set subnet 100.64.100.0 255.255.252.0
+    next
+    edit "pve-mgmt-v4"
+        set subnet <PVE_MGMT_IP> 255.255.255.255
+    next
+    edit "fgt-mgmt-v4"
+        set subnet <FGT_MGMT_IP> 255.255.255.255
+    next
+end
+
+config firewall addrgrp
+    edit "grp-mgmt-v4"
+        set member "pve-mgmt-v4" "fgt-mgmt-v4"
+    next
+end
+
+config firewall address6
+    edit "pub6-vm-pool"
+        set ip6 <V6_VM_SUBNET_113>
+    next
+    edit "pve-mgmt-v6"
+        set ip6 <PVE_MGMT_V6>/128
+    next
+end
+
+config firewall addrgrp6
+    edit "grp-mgmt-v6"
+        set member "pve-mgmt-v6"
+    next
+end
+
+config firewall service custom
+    edit "SVC-QUIC-UDP443"
+        set comment "Block HTTP/3 QUIC so HTTPS falls back to TCP 443 for TLS SNI audit"
+        set udp-portrange 443
+    next
+    edit "SVC-DOT-853"
+        set comment "Block DNS-over-TLS so DNS uses port 53 for DNS Filter audit"
+        set tcp-portrange 853
+        set udp-portrange 853
+    next
+end
+
+config firewall ippool
+    edit "pool-<NAT_IP_LAST_OCTET>"
+        set startip <NAT_PUBLIC_IP>
+        set endip <NAT_PUBLIC_IP>
+    next
+end
+
+# 占位 VIP：保证 vipgrp 非空即可被入站策略 20 引用；端口 1 避开客户 10000-65535 池且回指 RFC5737 黑洞
+config firewall vip
+    edit "idc-ph-<NAT_PUBLIC_IP_DIGITS>"
+        set comment "Placeholder keeping vipgrp non-empty"
+        set src-filter "192.0.2.1"
+        set extip <NAT_PUBLIC_IP>
+        set mappedip "192.0.2.1"
+        set extintf "port1"
+        set portforward enable
+        set extport 1
+        set mappedport 1
+    next
+end
+
+config firewall vipgrp
+    edit "vipgrp-nat-<NAT_IP_LAST_OCTET>"
+        set interface "port1"
+        set comments "<NAT_PUBLIC_IP> inbound port forwarding group"
+        set member "idc-ph-<NAT_PUBLIC_IP_DIGITS>"
+    next
+end
+
+# ---------- 5. 明文 DNS 与 HTTPS SNI 合规拦截与审计 ----------
+config webfilter urlfilter
+    edit 1
+        set name "block-cn-social-gov-url"
+        set comment "Block mainland CN social platforms and gov sites via URL/SNI"
+        config entries
+            edit 1
+                set url "gov.cn"
+                set type wildcard
+                set action block
+            next
+            edit 2
+                set url "*.gov.cn"
+                set type wildcard
+                set action block
+            next
+            edit 3
+                set url "*.gov"
+                set type wildcard
+                set action block
+            next
+            edit 4
+                set url "gov.hk"
+                set type wildcard
+                set action block
+            next
+            edit 5
+                set url "*.gov.hk"
+                set type wildcard
+                set action block
+            next
+            edit 6
+                set url "gov.mo"
+                set type wildcard
+                set action block
+            next
+            edit 7
+                set url "*.gov.mo"
+                set type wildcard
+                set action block
+            next
+            edit 8
+                set url "gov.tw"
+                set type wildcard
+                set action block
+            next
+            edit 9
+                set url "*.gov.tw"
+                set type wildcard
+                set action block
+            next
+            edit 10
+                set url "gov.uk"
+                set type wildcard
+                set action block
+            next
+            edit 11
+                set url "*.gov.uk"
+                set type wildcard
+                set action block
+            next
+            edit 12
+                set url "gov.au"
+                set type wildcard
+                set action block
+            next
+            edit 13
+                set url "*.gov.au"
+                set type wildcard
+                set action block
+            next
+            edit 14
+                set url "gov.sg"
+                set type wildcard
+                set action block
+            next
+            edit 15
+                set url "*.gov.sg"
+                set type wildcard
+                set action block
+            next
+            edit 16
+                set url "weixin.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 17
+                set url "*.weixin.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 18
+                set url "wx.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 19
+                set url "*.wx.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 20
+                set url "wx2.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 21
+                set url "*.wx2.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 22
+                set url "wechat.com"
+                set type wildcard
+                set action block
+            next
+            edit 23
+                set url "*.wechat.com"
+                set type wildcard
+                set action block
+            next
+            edit 24
+                set url "qzone.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 25
+                set url "*.qzone.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 26
+                set url "im.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 27
+                set url "*.im.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 28
+                set url "qun.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 29
+                set url "*.qun.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 30
+                set url "ti.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 31
+                set url "*.ti.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 32
+                set url "pd.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 33
+                set url "*.pd.qq.com"
+                set type wildcard
+                set action block
+            next
+            edit 34
+                set url "weibo.com"
+                set type wildcard
+                set action block
+            next
+            edit 35
+                set url "*.weibo.com"
+                set type wildcard
+                set action block
+            next
+            edit 36
+                set url "weibo.cn"
+                set type wildcard
+                set action block
+            next
+            edit 37
+                set url "*.weibo.cn"
+                set type wildcard
+                set action block
+            next
+            edit 38
+                set url "weibocdn.com"
+                set type wildcard
+                set action block
+            next
+            edit 39
+                set url "*.weibocdn.com"
+                set type wildcard
+                set action block
+            next
+            edit 40
+                set url "sinaweibo.com"
+                set type wildcard
+                set action block
+            next
+            edit 41
+                set url "*.sinaweibo.com"
+                set type wildcard
+                set action block
+            next
+            edit 42
+                set url "douyin.com"
+                set type wildcard
+                set action block
+            next
+            edit 43
+                set url "*.douyin.com"
+                set type wildcard
+                set action block
+            next
+            edit 44
+                set url "iesdouyin.com"
+                set type wildcard
+                set action block
+            next
+            edit 45
+                set url "*.iesdouyin.com"
+                set type wildcard
+                set action block
+            next
+            edit 46
+                set url "douyinpic.com"
+                set type wildcard
+                set action block
+            next
+            edit 47
+                set url "*.douyinpic.com"
+                set type wildcard
+                set action block
+            next
+            edit 48
+                set url "douyinvod.com"
+                set type wildcard
+                set action block
+            next
+            edit 49
+                set url "*.douyinvod.com"
+                set type wildcard
+                set action block
+            next
+            edit 50
+                set url "toutiao.com"
+                set type wildcard
+                set action block
+            next
+            edit 51
+                set url "*.toutiao.com"
+                set type wildcard
+                set action block
+            next
+            edit 52
+                set url "snssdk.com"
+                set type wildcard
+                set action block
+            next
+            edit 53
+                set url "*.snssdk.com"
+                set type wildcard
+                set action block
+            next
+            edit 54
+                set url "ixigua.com"
+                set type wildcard
+                set action block
+            next
+            edit 55
+                set url "*.ixigua.com"
+                set type wildcard
+                set action block
+            next
+            edit 56
+                set url "xiaohongshu.com"
+                set type wildcard
+                set action block
+            next
+            edit 57
+                set url "*.xiaohongshu.com"
+                set type wildcard
+                set action block
+            next
+            edit 58
+                set url "xhslink.com"
+                set type wildcard
+                set action block
+            next
+            edit 59
+                set url "*.xhslink.com"
+                set type wildcard
+                set action block
+            next
+            edit 60
+                set url "xhscdn.com"
+                set type wildcard
+                set action block
+            next
+            edit 61
+                set url "*.xhscdn.com"
+                set type wildcard
+                set action block
+            next
+            edit 62
+                set url "zhihu.com"
+                set type wildcard
+                set action block
+            next
+            edit 63
+                set url "*.zhihu.com"
+                set type wildcard
+                set action block
+            next
+            edit 64
+                set url "zhimg.com"
+                set type wildcard
+                set action block
+            next
+            edit 65
+                set url "*.zhimg.com"
+                set type wildcard
+                set action block
+            next
+            edit 66
+                set url "bilibili.com"
+                set type wildcard
+                set action block
+            next
+            edit 67
+                set url "*.bilibili.com"
+                set type wildcard
+                set action block
+            next
+            edit 68
+                set url "b23.tv"
+                set type wildcard
+                set action block
+            next
+            edit 69
+                set url "*.b23.tv"
+                set type wildcard
+                set action block
+            next
+            edit 70
+                set url "bilivideo.com"
+                set type wildcard
+                set action block
+            next
+            edit 71
+                set url "*.bilivideo.com"
+                set type wildcard
+                set action block
+            next
+            edit 72
+                set url "hdslb.com"
+                set type wildcard
+                set action block
+            next
+            edit 73
+                set url "*.hdslb.com"
+                set type wildcard
+                set action block
+            next
+            edit 74
+                set url "acfun.cn"
+                set type wildcard
+                set action block
+            next
+            edit 75
+                set url "*.acfun.cn"
+                set type wildcard
+                set action block
+            next
+            edit 76
+                set url "kuaishou.com"
+                set type wildcard
+                set action block
+            next
+            edit 77
+                set url "*.kuaishou.com"
+                set type wildcard
+                set action block
+            next
+            edit 78
+                set url "gifshow.com"
+                set type wildcard
+                set action block
+            next
+            edit 79
+                set url "*.gifshow.com"
+                set type wildcard
+                set action block
+            next
+            edit 80
+                set url "ksapisrv.com"
+                set type wildcard
+                set action block
+            next
+            edit 81
+                set url "*.ksapisrv.com"
+                set type wildcard
+                set action block
+            next
+            edit 82
+                set url "kwai.com"
+                set type wildcard
+                set action block
+            next
+            edit 83
+                set url "*.kwai.com"
+                set type wildcard
+                set action block
+            next
+            edit 84
+                set url "douban.com"
+                set type wildcard
+                set action block
+            next
+            edit 85
+                set url "*.douban.com"
+                set type wildcard
+                set action block
+            next
+            edit 86
+                set url "doubanio.com"
+                set type wildcard
+                set action block
+            next
+            edit 87
+                set url "*.doubanio.com"
+                set type wildcard
+                set action block
+            next
+            edit 88
+                set url "tieba.baidu.com"
+                set type wildcard
+                set action block
+            next
+            edit 89
+                set url "*.tieba.baidu.com"
+                set type wildcard
+                set action block
+            next
+            edit 90
+                set url "hupu.com"
+                set type wildcard
+                set action block
+            next
+            edit 91
+                set url "*.hupu.com"
+                set type wildcard
+                set action block
+            next
+            edit 92
+                set url "nga.cn"
+                set type wildcard
+                set action block
+            next
+            edit 93
+                set url "*.nga.cn"
+                set type wildcard
+                set action block
+            next
+            edit 94
+                set url "ngabbs.com"
+                set type wildcard
+                set action block
+            next
+            edit 95
+                set url "*.ngabbs.com"
+                set type wildcard
+                set action block
+            next
+            edit 96
+                set url "momo.com"
+                set type wildcard
+                set action block
+            next
+            edit 97
+                set url "*.momo.com"
+                set type wildcard
+                set action block
+            next
+            edit 98
+                set url "immomo.com"
+                set type wildcard
+                set action block
+            next
+            edit 99
+                set url "*.immomo.com"
+                set type wildcard
+                set action block
+            next
+            edit 100
+                set url "soulapp.cn"
+                set type wildcard
+                set action block
+            next
+            edit 101
+                set url "*.soulapp.cn"
+                set type wildcard
+                set action block
+            next
+            edit 102
+                set url "soulsmile.cn"
+                set type wildcard
+                set action block
+            next
+            edit 103
+                set url "*.soulsmile.cn"
+                set type wildcard
+                set action block
+            next
+            edit 104
+                set url "tantanapp.com"
+                set type wildcard
+                set action block
+            next
+            edit 105
+                set url "*.tantanapp.com"
+                set type wildcard
+                set action block
+            next
+            edit 106
+                set url "lofter.com"
+                set type wildcard
+                set action block
+            next
+            edit 107
+                set url "*.lofter.com"
+                set type wildcard
+                set action block
+            next
+            edit 108
+                set url "jianshu.com"
+                set type wildcard
+                set action block
+            next
+            edit 109
+                set url "*.jianshu.com"
+                set type wildcard
+                set action block
+            next
+            edit 110
+                set url "coolapk.com"
+                set type wildcard
+                set action block
+            next
+            edit 111
+                set url "*.coolapk.com"
+                set type wildcard
+                set action block
+            next
+            edit 112
+                set url "taptap.cn"
+                set type wildcard
+                set action block
+            next
+            edit 113
+                set url "*.taptap.cn"
+                set type wildcard
+                set action block
+            next
+            edit 114
+                set url "taptap.com"
+                set type wildcard
+                set action block
+            next
+            edit 115
+                set url "*.taptap.com"
+                set type wildcard
+                set action block
+            next
+            edit 116
+                set url "xueqiu.com"
+                set type wildcard
+                set action block
+            next
+            edit 117
+                set url "*.xueqiu.com"
+                set type wildcard
+                set action block
+            next
+            edit 118
+                set url "maimai.cn"
+                set type wildcard
+                set action block
+            next
+            edit 119
+                set url "*.maimai.cn"
+                set type wildcard
+                set action block
+            next
+            edit 120
+                set url "zuiyou.com"
+                set type wildcard
+                set action block
+            next
+            edit 121
+                set url "*.zuiyou.com"
+                set type wildcard
+                set action block
+            next
+            edit 122
+                set url "izuiyou.com"
+                set type wildcard
+                set action block
+            next
+            edit 123
+                set url "*.izuiyou.com"
+                set type wildcard
+                set action block
+            next
+            edit 124
+                set url "renren.com"
+                set type wildcard
+                set action block
+            next
+            edit 125
+                set url "*.renren.com"
+                set type wildcard
+                set action block
+            next
+            edit 126
+                set url "tianya.cn"
+                set type wildcard
+                set action block
+            next
+            edit 127
+                set url "*.tianya.cn"
+                set type wildcard
+                set action block
+            next
+            edit 128
+                set url "19lou.com"
+                set type wildcard
+                set action block
+            next
+            edit 129
+                set url "*.19lou.com"
+                set type wildcard
+                set action block
+            next
+            edit 130
+                set url "huaban.com"
+                set type wildcard
+                set action block
+            next
+            edit 131
+                set url "*.huaban.com"
+                set type wildcard
+                set action block
+            next
+            edit 132
+                set url "meipai.com"
+                set type wildcard
+                set action block
+            next
+            edit 133
+                set url "*.meipai.com"
+                set type wildcard
+                set action block
+            next
+            edit 134
+                set url "yy.com"
+                set type wildcard
+                set action block
+            next
+            edit 135
+                set url "*.yy.com"
+                set type wildcard
+                set action block
+            next
+            edit 136
+                set url "huya.com"
+                set type wildcard
+                set action block
+            next
+            edit 137
+                set url "*.huya.com"
+                set type wildcard
+                set action block
+            next
+            edit 138
+                set url "douyu.com"
+                set type wildcard
+                set action block
+            next
+            edit 139
+                set url "*.douyu.com"
+                set type wildcard
+                set action block
+            next
+        end
+    next
+end
+
+config dnsfilter domain-filter
+    edit 1
+        set name "block-cn-social-gov-dns"
+        set comment "Block mainland CN social platforms and gov sites"
+        config entries
+            edit 1
+                set domain "gov.cn"
+                set type wildcard
+            next
+            edit 2
+                set domain "*.gov.cn"
+                set type wildcard
+            next
+            edit 3
+                set domain "*.gov"
+                set type wildcard
+            next
+            edit 4
+                set domain "gov.hk"
+                set type wildcard
+            next
+            edit 5
+                set domain "*.gov.hk"
+                set type wildcard
+            next
+            edit 6
+                set domain "gov.mo"
+                set type wildcard
+            next
+            edit 7
+                set domain "*.gov.mo"
+                set type wildcard
+            next
+            edit 8
+                set domain "gov.tw"
+                set type wildcard
+            next
+            edit 9
+                set domain "*.gov.tw"
+                set type wildcard
+            next
+            edit 10
+                set domain "gov.uk"
+                set type wildcard
+            next
+            edit 11
+                set domain "*.gov.uk"
+                set type wildcard
+            next
+            edit 12
+                set domain "gov.au"
+                set type wildcard
+            next
+            edit 13
+                set domain "*.gov.au"
+                set type wildcard
+            next
+            edit 14
+                set domain "gov.sg"
+                set type wildcard
+            next
+            edit 15
+                set domain "*.gov.sg"
+                set type wildcard
+            next
+            edit 16
+                set domain "weixin.qq.com"
+                set type wildcard
+            next
+            edit 17
+                set domain "*.weixin.qq.com"
+                set type wildcard
+            next
+            edit 18
+                set domain "wx.qq.com"
+                set type wildcard
+            next
+            edit 19
+                set domain "*.wx.qq.com"
+                set type wildcard
+            next
+            edit 20
+                set domain "wx2.qq.com"
+                set type wildcard
+            next
+            edit 21
+                set domain "*.wx2.qq.com"
+                set type wildcard
+            next
+            edit 22
+                set domain "wechat.com"
+                set type wildcard
+            next
+            edit 23
+                set domain "*.wechat.com"
+                set type wildcard
+            next
+            edit 24
+                set domain "qzone.qq.com"
+                set type wildcard
+            next
+            edit 25
+                set domain "*.qzone.qq.com"
+                set type wildcard
+            next
+            edit 26
+                set domain "im.qq.com"
+                set type wildcard
+            next
+            edit 27
+                set domain "*.im.qq.com"
+                set type wildcard
+            next
+            edit 28
+                set domain "qun.qq.com"
+                set type wildcard
+            next
+            edit 29
+                set domain "*.qun.qq.com"
+                set type wildcard
+            next
+            edit 30
+                set domain "ti.qq.com"
+                set type wildcard
+            next
+            edit 31
+                set domain "*.ti.qq.com"
+                set type wildcard
+            next
+            edit 32
+                set domain "pd.qq.com"
+                set type wildcard
+            next
+            edit 33
+                set domain "*.pd.qq.com"
+                set type wildcard
+            next
+            edit 34
+                set domain "weibo.com"
+                set type wildcard
+            next
+            edit 35
+                set domain "*.weibo.com"
+                set type wildcard
+            next
+            edit 36
+                set domain "weibo.cn"
+                set type wildcard
+            next
+            edit 37
+                set domain "*.weibo.cn"
+                set type wildcard
+            next
+            edit 38
+                set domain "weibocdn.com"
+                set type wildcard
+            next
+            edit 39
+                set domain "*.weibocdn.com"
+                set type wildcard
+            next
+            edit 40
+                set domain "sinaweibo.com"
+                set type wildcard
+            next
+            edit 41
+                set domain "*.sinaweibo.com"
+                set type wildcard
+            next
+            edit 42
+                set domain "douyin.com"
+                set type wildcard
+            next
+            edit 43
+                set domain "*.douyin.com"
+                set type wildcard
+            next
+            edit 44
+                set domain "iesdouyin.com"
+                set type wildcard
+            next
+            edit 45
+                set domain "*.iesdouyin.com"
+                set type wildcard
+            next
+            edit 46
+                set domain "douyinpic.com"
+                set type wildcard
+            next
+            edit 47
+                set domain "*.douyinpic.com"
+                set type wildcard
+            next
+            edit 48
+                set domain "douyinvod.com"
+                set type wildcard
+            next
+            edit 49
+                set domain "*.douyinvod.com"
+                set type wildcard
+            next
+            edit 50
+                set domain "toutiao.com"
+                set type wildcard
+            next
+            edit 51
+                set domain "*.toutiao.com"
+                set type wildcard
+            next
+            edit 52
+                set domain "snssdk.com"
+                set type wildcard
+            next
+            edit 53
+                set domain "*.snssdk.com"
+                set type wildcard
+            next
+            edit 54
+                set domain "ixigua.com"
+                set type wildcard
+            next
+            edit 55
+                set domain "*.ixigua.com"
+                set type wildcard
+            next
+            edit 56
+                set domain "xiaohongshu.com"
+                set type wildcard
+            next
+            edit 57
+                set domain "*.xiaohongshu.com"
+                set type wildcard
+            next
+            edit 58
+                set domain "xhslink.com"
+                set type wildcard
+            next
+            edit 59
+                set domain "*.xhslink.com"
+                set type wildcard
+            next
+            edit 60
+                set domain "xhscdn.com"
+                set type wildcard
+            next
+            edit 61
+                set domain "*.xhscdn.com"
+                set type wildcard
+            next
+            edit 62
+                set domain "zhihu.com"
+                set type wildcard
+            next
+            edit 63
+                set domain "*.zhihu.com"
+                set type wildcard
+            next
+            edit 64
+                set domain "zhimg.com"
+                set type wildcard
+            next
+            edit 65
+                set domain "*.zhimg.com"
+                set type wildcard
+            next
+            edit 66
+                set domain "bilibili.com"
+                set type wildcard
+            next
+            edit 67
+                set domain "*.bilibili.com"
+                set type wildcard
+            next
+            edit 68
+                set domain "b23.tv"
+                set type wildcard
+            next
+            edit 69
+                set domain "*.b23.tv"
+                set type wildcard
+            next
+            edit 70
+                set domain "bilivideo.com"
+                set type wildcard
+            next
+            edit 71
+                set domain "*.bilivideo.com"
+                set type wildcard
+            next
+            edit 72
+                set domain "hdslb.com"
+                set type wildcard
+            next
+            edit 73
+                set domain "*.hdslb.com"
+                set type wildcard
+            next
+            edit 74
+                set domain "acfun.cn"
+                set type wildcard
+            next
+            edit 75
+                set domain "*.acfun.cn"
+                set type wildcard
+            next
+            edit 76
+                set domain "kuaishou.com"
+                set type wildcard
+            next
+            edit 77
+                set domain "*.kuaishou.com"
+                set type wildcard
+            next
+            edit 78
+                set domain "gifshow.com"
+                set type wildcard
+            next
+            edit 79
+                set domain "*.gifshow.com"
+                set type wildcard
+            next
+            edit 80
+                set domain "ksapisrv.com"
+                set type wildcard
+            next
+            edit 81
+                set domain "*.ksapisrv.com"
+                set type wildcard
+            next
+            edit 82
+                set domain "kwai.com"
+                set type wildcard
+            next
+            edit 83
+                set domain "*.kwai.com"
+                set type wildcard
+            next
+            edit 84
+                set domain "douban.com"
+                set type wildcard
+            next
+            edit 85
+                set domain "*.douban.com"
+                set type wildcard
+            next
+            edit 86
+                set domain "doubanio.com"
+                set type wildcard
+            next
+            edit 87
+                set domain "*.doubanio.com"
+                set type wildcard
+            next
+            edit 88
+                set domain "tieba.baidu.com"
+                set type wildcard
+            next
+            edit 89
+                set domain "*.tieba.baidu.com"
+                set type wildcard
+            next
+            edit 90
+                set domain "hupu.com"
+                set type wildcard
+            next
+            edit 91
+                set domain "*.hupu.com"
+                set type wildcard
+            next
+            edit 92
+                set domain "nga.cn"
+                set type wildcard
+            next
+            edit 93
+                set domain "*.nga.cn"
+                set type wildcard
+            next
+            edit 94
+                set domain "ngabbs.com"
+                set type wildcard
+            next
+            edit 95
+                set domain "*.ngabbs.com"
+                set type wildcard
+            next
+            edit 96
+                set domain "momo.com"
+                set type wildcard
+            next
+            edit 97
+                set domain "*.momo.com"
+                set type wildcard
+            next
+            edit 98
+                set domain "immomo.com"
+                set type wildcard
+            next
+            edit 99
+                set domain "*.immomo.com"
+                set type wildcard
+            next
+            edit 100
+                set domain "soulapp.cn"
+                set type wildcard
+            next
+            edit 101
+                set domain "*.soulapp.cn"
+                set type wildcard
+            next
+            edit 102
+                set domain "soulsmile.cn"
+                set type wildcard
+            next
+            edit 103
+                set domain "*.soulsmile.cn"
+                set type wildcard
+            next
+            edit 104
+                set domain "tantanapp.com"
+                set type wildcard
+            next
+            edit 105
+                set domain "*.tantanapp.com"
+                set type wildcard
+            next
+            edit 106
+                set domain "lofter.com"
+                set type wildcard
+            next
+            edit 107
+                set domain "*.lofter.com"
+                set type wildcard
+            next
+            edit 108
+                set domain "jianshu.com"
+                set type wildcard
+            next
+            edit 109
+                set domain "*.jianshu.com"
+                set type wildcard
+            next
+            edit 110
+                set domain "coolapk.com"
+                set type wildcard
+            next
+            edit 111
+                set domain "*.coolapk.com"
+                set type wildcard
+            next
+            edit 112
+                set domain "taptap.cn"
+                set type wildcard
+            next
+            edit 113
+                set domain "*.taptap.cn"
+                set type wildcard
+            next
+            edit 114
+                set domain "taptap.com"
+                set type wildcard
+            next
+            edit 115
+                set domain "*.taptap.com"
+                set type wildcard
+            next
+            edit 116
+                set domain "xueqiu.com"
+                set type wildcard
+            next
+            edit 117
+                set domain "*.xueqiu.com"
+                set type wildcard
+            next
+            edit 118
+                set domain "maimai.cn"
+                set type wildcard
+            next
+            edit 119
+                set domain "*.maimai.cn"
+                set type wildcard
+            next
+            edit 120
+                set domain "zuiyou.com"
+                set type wildcard
+            next
+            edit 121
+                set domain "*.zuiyou.com"
+                set type wildcard
+            next
+            edit 122
+                set domain "izuiyou.com"
+                set type wildcard
+            next
+            edit 123
+                set domain "*.izuiyou.com"
+                set type wildcard
+            next
+            edit 124
+                set domain "renren.com"
+                set type wildcard
+            next
+            edit 125
+                set domain "*.renren.com"
+                set type wildcard
+            next
+            edit 126
+                set domain "tianya.cn"
+                set type wildcard
+            next
+            edit 127
+                set domain "*.tianya.cn"
+                set type wildcard
+            next
+            edit 128
+                set domain "19lou.com"
+                set type wildcard
+            next
+            edit 129
+                set domain "*.19lou.com"
+                set type wildcard
+            next
+            edit 130
+                set domain "huaban.com"
+                set type wildcard
+            next
+            edit 131
+                set domain "*.huaban.com"
+                set type wildcard
+            next
+            edit 132
+                set domain "meipai.com"
+                set type wildcard
+            next
+            edit 133
+                set domain "*.meipai.com"
+                set type wildcard
+            next
+            edit 134
+                set domain "yy.com"
+                set type wildcard
+            next
+            edit 135
+                set domain "*.yy.com"
+                set type wildcard
+            next
+            edit 136
+                set domain "huya.com"
+                set type wildcard
+            next
+            edit 137
+                set domain "*.huya.com"
+                set type wildcard
+            next
+            edit 138
+                set domain "douyu.com"
+                set type wildcard
+            next
+            edit 139
+                set domain "*.douyu.com"
+                set type wildcard
+            next
+        end
+    next
+end
+
+config dnsfilter profile
+    edit "audit-block-dns"
+        set comment "Audit & block CN social media and gov sites (local only, no FortiGuard)"
+        config domain-filter
+            set domain-filter-table 1
+        end
+        config ftgd-dns
+            set options error-allow
+        end
+        set log-all-domain enable
+        set sdns-ftgd-err-log disable
+        set block-action block
+    next
+end
+
+config webfilter profile
+    edit "audit-block-web"
+        set comment "Audit & block CN social media and gov sites via HTTP Host & HTTPS TLS SNI (no FortiGuard)"
+        set feature-set proxy
+        set https-replacemsg disable
+        config web
+            set urlfilter-table 1
+        end
+        config ftgd-wf
+            set options error-allow
+            set exempt-quota g21
+            set rate-javascript-urls disable
+            set rate-css-urls disable
+            set rate-crl-urls disable
+        end
+        set log-all-url enable
+        set web-ftgd-err-log disable
+    next
+end
+
+# ---------- 6. 特征库强化：IPS 全局优化、自定义规则、应用控制与双方向 IPS ----------
+config ips global
+    set fail-open enable
+    set engine-count 4
+end
+
+config ips custom
+    edit "IDC.Log4Shell.JNDI"
+        set signature "F-SBID( --attack_id 5590; --name "IDC.Log4Shell.JNDI"; --protocol tcp; --service HTTP; --pattern "${jndi:"; --no_case; --pcre "/\$\{jndi\x3a(ldap|ldaps|rmi|dns|iiop)\x3a/i"; )"
+        set comment "Block JNDI Log4Shell exploit attempts"
+    next
+    edit "IDC.Mining.Stratum"
+        set signature "F-SBID( --attack_id 2220; --name "IDC.Mining.Stratum"; --protocol tcp; --flow from_client; --pattern "mining.subscribe"; --no_case; )"
+        set comment "Block Stratum cryptocurrency mining traffic"
+    next
+    edit "IDC.Outbound.Scanner.UA"
+        set signature "F-SBID( --attack_id 8427; --name "IDC.Outbound.Scanner.UA"; --protocol tcp; --flow from_client; --service HTTP; --pattern "User-Agent:"; --no_case; --pcre "/User-Agent\x3a[^\r\n]*(sqlmap|nikto|nuclei|masscan|zgrab)/i"; )"
+        set comment "Block outbound security scanner HTTP signatures"
+    next
+end
+
+config application list
+    edit "idc-vm-app-audit"
+        set comment "IDC VM outbound app control: block P2P, Tor, and CN social apps; monitor Proxy and others"
+        set other-application-action pass
+        set other-application-log enable
+        set unknown-application-action pass
+        set unknown-application-log disable
+        config entries
+            edit 1
+                set category 2
+                set action block
+                set log enable
+            next
+            edit 2
+                set application 15565 30452
+                set action block
+                set log enable
+            next
+            edit 3
+                set application 33760 39523 36648 36730 36741 36742 36743 24530 24531 35305 35191 35196 35197 35119 35116 16086 16107 16108 27510 28469 24810 27506 108855300 38845 17869 32317 16114 37464 18096 18095 40702
+                set action block
+                set log enable
+            next
+            edit 4
+                set category 6
+                set action pass
+                set log enable
+            next
+            edit 5
+                set action pass
+                set log enable
+            next
+        end
+    next
+end
+
+config ips sensor
+    edit "idc-nat-inbound-ips"
+        set comment "Protect inbound NAT and IPv6 exposed services from server-side exploits"
+        set block-malicious-url enable
+        config entries
+            edit 1
+                set rule 5590
+                set status enable
+                set action block
+                set log enable
+            next
+            edit 2
+                set location server
+                set severity high critical
+                set status enable
+                set action block
+                set log enable
+            next
+            edit 3
+                set location server
+                set severity medium
+                set status enable
+                set action pass
+                set log enable
+            next
+        end
+    next
+    edit "idc-vm-outbound-ips"
+        set comment "Block compromised VM outbound critical exploits, mining, and scanners"
+        set block-malicious-url enable
+        config entries
+            edit 1
+                set rule 5590 2220
+                set status enable
+                set action block
+                set log enable
+            next
+            edit 2
+                set rule 8427
+                set status enable
+                set action block
+                set log enable
+            next
+            edit 3
+                set location server client
+                set severity critical
+                set status enable
+                set action block
+                set log enable
+            next
+            edit 4
+                set location server client
+                set severity high
+                set status enable
+                set action pass
+                set log enable
+            next
+        end
+    next
+end
+
+# ---------- 7. 安全策略 (按严格顺序: 隔离管理面 -> 防绕过 -> 出站审计与特征拦截 -> 入站防护 -> 兜底拒绝) ----------
+config firewall policy
+    edit 5
+        set name "deny-vm-to-mgmt"
+        set srcintf "port2"
+        set dstintf "port1"
+        set srcaddr "lan-nat-22"
+        set dstaddr "grp-mgmt-v4"
+        set srcaddr6 "pub6-vm-pool"
+        set dstaddr6 "grp-mgmt-v6"
+        set schedule "always"
+        set service "ALL"
+        set logtraffic all
+    next
+    edit 6
+        set name "deny-bypass-quic-dot"
+        set srcintf "port2"
+        set dstintf "port1"
+        set srcaddr "lan-nat-22"
+        set dstaddr "all"
+        set srcaddr6 "pub6-vm-pool"
+        set dstaddr6 "all"
+        set schedule "always"
+        set service "SVC-QUIC-UDP443" "SVC-DOT-853"
+        set logtraffic all
+    next
+    edit 10
+        set name "nat-out-v4-<NAT_IP_LAST_OCTET>"
+        set srcintf "port2"
+        set dstintf "port1"
+        set action accept
+        set srcaddr "lan-nat-22"
+        set dstaddr "all"
+        set schedule "always"
+        set service "ALL"
+        set utm-status enable
+        set inspection-mode proxy
+        set ssl-ssh-profile "certificate-inspection"
+        set webfilter-profile "audit-block-web"
+        set dnsfilter-profile "audit-block-dns"
+        set ips-sensor "idc-vm-outbound-ips"
+        set application-list "idc-vm-app-audit"
+        set logtraffic all
+        set nat enable
+        set ippool enable
+        set poolname "pool-<NAT_IP_LAST_OCTET>"
+    next
+    edit 11
+        set name "pub6-out-direct"
+        set srcintf "port2"
+        set dstintf "port1"
+        set action accept
+        set srcaddr6 "pub6-vm-pool"
+        set dstaddr6 "all"
+        set schedule "always"
+        set service "ALL"
+        set utm-status enable
+        set inspection-mode proxy
+        set ssl-ssh-profile "certificate-inspection"
+        set webfilter-profile "audit-block-web"
+        set dnsfilter-profile "audit-block-dns"
+        set ips-sensor "idc-vm-outbound-ips"
+        set application-list "idc-vm-app-audit"
+        set logtraffic all
+    next
+    edit 20
+        set name "nat-in-v4-<NAT_IP_LAST_OCTET>"
+        set srcintf "port1"
+        set dstintf "port2"
+        set action accept
+        set srcaddr "all"
+        set dstaddr "vipgrp-nat-<NAT_IP_LAST_OCTET>"
+        set schedule "always"
+        set service "ALL"
+        set utm-status enable
+        set inspection-mode flow
+        set ssl-ssh-profile "no-inspection"
+        set ips-sensor "idc-nat-inbound-ips"
+        set logtraffic all
+    next
+    edit 21
+        set name "pub6-in-direct"
+        set srcintf "port1"
+        set dstintf "port2"
+        set action accept
+        set srcaddr6 "all"
+        set dstaddr6 "pub6-vm-pool"
+        set schedule "always"
+        set service "ALL"
+        set utm-status enable
+        set inspection-mode flow
+        set ssl-ssh-profile "no-inspection"
+        set ips-sensor "idc-nat-inbound-ips"
+        set logtraffic all
+    next
+    edit 99
+        set name "inbound-deny-log"
+        set srcintf "port1"
+        set dstintf "port2"
+        set srcaddr "all"
+        set dstaddr "all"
+        set srcaddr6 "all"
+        set dstaddr6 "all"
+        set schedule "always"
+        set service "ALL"
+        set logtraffic all
+    next
+end
+
+# ---------- 8. [可选] 外部威胁情报源免授权热更新模板 ----------
+# 若部署了内网纯文本黑名单 HTTP 服务，取消注释后绑定至 dnsfilter / firewall policy 即可每小时热更新：
+# config system external-resource
+#     edit "idc-feed-ban-domains"
+#         set type domain
+#         set resource "https://<INTERNAL_FEED_HOST>/ban-domains.txt"
+#         set refresh-rate 60
+#     next
+#     edit "idc-feed-ban-ips"
+#         set type address
+#         set resource "https://<INTERNAL_FEED_HOST>/ban-ips.txt"
+#         set refresh-rate 60
+#     next
+# end
