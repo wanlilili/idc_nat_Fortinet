@@ -27,10 +27,27 @@ type mockFortiGate struct {
 	vips          map[string]FortiVIP
 	vipgrps       map[string]*FortiVIPGroup
 	policyDst     map[int]map[string]bool
+	dnsLogs       []FortiDNSLog
+	webLogs       []FortiWebFilterLog
+	dns404        bool
+	web404        bool
 	nextErr       error
 	failVIPProto  string
 	failGroupAdd  bool
 	calls         []string
+}
+
+type recordedNotify struct {
+	Target  string
+	Channel string
+	Title   string
+	Body    string
+}
+
+type recordedWebhook struct {
+	URL     string
+	Body    string
+	Headers map[string]string
 }
 
 func newMockFortiGate() *mockFortiGate {
@@ -96,6 +113,18 @@ func (fg *mockFortiGate) HandleHTTP(method, rawURL string, headers map[string]st
 				"model_number": "VM64-KVM",
 			},
 		})
+
+	case method == "GET" && p == "/api/v2/log/disk/dns/dns":
+		if fg.dns404 {
+			return fg.jsonResp(404, map[string]any{"status": "error", "http_status": 404})
+		}
+		return fg.jsonResp(200, map[string]any{"status": "success", "results": fg.dnsLogs})
+
+	case method == "GET" && p == "/api/v2/log/disk/webfilter/webfilter":
+		if fg.web404 {
+			return fg.jsonResp(404, map[string]any{"status": "error", "http_status": 404})
+		}
+		return fg.jsonResp(200, map[string]any{"status": "success", "results": fg.webLogs})
 
 	case method == "GET" && p == "/api/v2/cmdb/firewall/vip":
 		names := make([]string, 0, len(fg.vips))
@@ -318,15 +347,20 @@ func (fg *mockFortiGate) HandleHTTP(method, rawURL string, headers map[string]st
 // ---- In-Memory Fake Host ---------------------------------------------------
 
 type fakeHost struct {
-	mu       sync.Mutex
-	kv       map[string]string
-	locks    map[string]string
-	services map[string]*sdk.Service
-	nodes    []sdk.Node
-	plans    []sdk.Plan
-	audits   []string
-	fg       *mockFortiGate
-	fgs      map[string]*mockFortiGate
+	mu          sync.Mutex
+	kv          map[string]string
+	locks       map[string]string
+	services    map[string]*sdk.Service
+	nodes       []sdk.Node
+	plans       []sdk.Plan
+	audits      []string
+	logs        []string
+	notifies    []recordedNotify
+	notifyErr   error
+	webhooks    []recordedWebhook
+	webhookFail bool
+	fg          *mockFortiGate
+	fgs         map[string]*mockFortiGate
 }
 
 func newFakeHost() *fakeHost {
@@ -341,8 +375,19 @@ func newFakeHost() *fakeHost {
 
 func (f *fakeHost) HTTP(method, rawURL string, headers map[string]string, body, _ string, _ int) (int, string, error) {
 	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
-		if target, ok := f.fgs[strings.ToLower(u.Hostname())]; ok {
+		hl := strings.ToLower(u.Hostname())
+		if target, ok := f.fgs[hl]; ok {
 			return target.HandleHTTP(method, rawURL, headers, body)
+		}
+		if method == "POST" && !strings.HasPrefix(u.Path, "/api/v2/") {
+			f.mu.Lock()
+			f.webhooks = append(f.webhooks, recordedWebhook{URL: rawURL, Body: body, Headers: headers})
+			fail := f.webhookFail
+			f.mu.Unlock()
+			if fail {
+				return 502, `{"ok":false}`, nil
+			}
+			return 200, `{"ok":true}`, nil
 		}
 	}
 	return f.fg.HandleHTTP(method, rawURL, headers, body)
@@ -446,7 +491,26 @@ func (f *fakeHost) Audit(action, targetType, targetID, detail, result string) {
 	f.audits = append(f.audits, fmt.Sprintf("%s:%s:%s:%s:%s", action, targetType, targetID, detail, result))
 }
 
-func (f *fakeHost) Log(_, _ string) {}
+func (f *fakeHost) Log(level, msg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.logs = append(f.logs, level+": "+msg)
+}
+
+func (f *fakeHost) NotifySend(targetUserID, channel, title, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.notifyErr != nil {
+		return f.notifyErr
+	}
+	f.notifies = append(f.notifies, recordedNotify{
+		Target:  targetUserID,
+		Channel: channel,
+		Title:   title,
+		Body:    body,
+	})
+	return nil
+}
 
 // ---- Test Fixtures ---------------------------------------------------------
 
@@ -524,13 +588,14 @@ func TestManifestJSONStrict(t *testing.T) {
 	if err := dec.Decode(&m); err != nil {
 		t.Fatalf("plugin.json failed strict decoding: %v", err)
 	}
-	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.3.0" {
+	if m.ABI != 1 || m.ID != "idc_nat_fortinet" || m.Version != "1.4.0" {
 		t.Fatalf("unexpected id/abi/version: %+v", m)
 	}
-	if len(m.Config) != 8 {
-		t.Fatalf("expected simplified v1.3.0 manifest with 8 config fields, got %d", len(m.Config))
+	if len(m.Config) != 9 {
+		t.Fatalf("expected v1.4.0 manifest with 9 config fields, got %d", len(m.Config))
 	}
 	hasExtraURLs := false
+	hasAuditWebhook := false
 	for _, f := range m.Config {
 		if strings.ContainsAny(f.Label+f.Help, "()（）") {
 			t.Fatalf("config field %q contains disallowed parentheses: label=%q help=%q", f.Key, f.Label, f.Help)
@@ -538,9 +603,21 @@ func TestManifestJSONStrict(t *testing.T) {
 		if f.Key == "extra_fortigate_urls" && f.Type == "url" {
 			hasExtraURLs = true
 		}
+		if f.Key == "audit_webhook_url" && f.Type == "url" {
+			hasAuditWebhook = true
+		}
 	}
-	if !hasExtraURLs {
-		t.Fatalf("expected extra_fortigate_urls url config field in v1.3.0 manifest")
+	if !hasExtraURLs || !hasAuditWebhook {
+		t.Fatalf("expected extra_fortigate_urls and audit_webhook_url config fields in v1.4.0 manifest")
+	}
+	hasNotifyPerm := false
+	for _, perm := range m.Permissions {
+		if perm == sdk.PermNotifySend {
+			hasNotifyPerm = true
+		}
+	}
+	if !hasNotifyPerm {
+		t.Fatalf("expected notify.send permission in v1.4.0 manifest, got %v", m.Permissions)
 	}
 	if sdk.AnyHighRisk(m.Permissions) {
 		t.Fatalf("plugin must not require L3 high-risk permissions, got %v", m.Permissions)
@@ -548,14 +625,17 @@ func TestManifestJSONStrict(t *testing.T) {
 	if len(m.HTTPHosts) != 1 || m.HTTPHosts[0] != "$config" {
 		t.Fatalf("expected http_hosts=['$config'], got %v", m.HTTPHosts)
 	}
-	hasProvisioned := false
+	hasProvisioned, hasTick := false, false
 	for _, ev := range m.Events {
 		if ev == sdk.EventServiceProvisioned {
 			hasProvisioned = true
 		}
+		if ev == sdk.EventTick {
+			hasTick = true
+		}
 	}
-	if !hasProvisioned {
-		t.Fatalf("expected service.provisioned event in manifest")
+	if !hasProvisioned || !hasTick {
+		t.Fatalf("expected service.provisioned and tick events in manifest, got %v", m.Events)
 	}
 	for _, f := range m.Config {
 		if f.Key == "allow_custom_ext_port" {
@@ -1652,7 +1732,7 @@ func TestMultiGateway_Reconcile_OrphanCleanup_PlanAndServiceOverride(t *testing.
 	}
 
 	// Render every admin tab cleanly under multi-gateway data.
-	for _, tab := range []string{"overview", "gateways", "plans", "ledger", "pools"} {
+	for _, tab := range []string{"overview", "dns_audit", "gateways", "plans", "ledger", "pools"} {
 		r := handle(&sdk.Request{Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff"}, Config: cfgMap, Input: map[string]string{"tab": tab}})
 		assertUIContract(t, r)
 	}
@@ -1817,7 +1897,7 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 		t.Fatalf("default gateway advanced meta override failed: %+v", defGw)
 	}
 
-	for _, tab := range []string{"overview", "gateways", "plans", "ledger", "pools"} {
+	for _, tab := range []string{"overview", "dns_audit", "gateways", "plans", "ledger", "pools"} {
 		r := handle(&sdk.Request{
 			Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff", Email: "ops@idc.test"},
 			Config: cfgMap, Input: map[string]string{"tab": tab},
@@ -1859,4 +1939,351 @@ func TestV130_UIHygiene_NoVendorLeak_NoParentheses_CompactTables(t *testing.T) {
 			t.Fatalf("admin service slot row must stay compact (<= 2 buttons), got %d", len(r.Buttons))
 		}
 	}
+}
+
+func TestDNSAudit_RuleMatching_And_IPv6ExactIndex(t *testing.T) {
+	fh := setupEnv(t)
+	rules := []string{"weixin", "weibo", "*.gov.cn", "mil.cn"}
+	ignores := []string{"open.weixin.qq.com"}
+
+	cases := []struct {
+		raw   string
+		match bool
+		rule  string
+	}{
+		{"WEIXIN.QQ.COM.", true, "weixin"},
+		{"mp.weixin.qq.com", true, "weixin"},
+		{"m.weibo.cn", true, "weibo"},
+		{"www.beijing.gov.cn", true, "*.gov.cn"},
+		{"gov.cn.", true, "*.gov.cn"},
+		{"www.mod.mil.cn", true, "mil.cn"},
+		{"open.weixin.qq.com", false, ""},
+		{"sub.open.weixin.qq.com", false, ""},
+		{"deb.debian.org", false, ""},
+		{"notgov.cn", false, ""},
+	}
+	for _, tc := range cases {
+		dom := normalizeAuditDomain(tc.raw)
+		rule, ok := matchAuditRule(dom, rules, ignores)
+		if ok != tc.match || rule != tc.rule {
+			t.Fatalf("matchAuditRule(%q -> %q) = (%q, %v), want (%q, %v)", tc.raw, dom, rule, ok, tc.rule, tc.match)
+		}
+	}
+
+	// Host-annotated IPv6 CIDR (e.g. :8003/113) must match ONLY :8003 and NOT neighboring :8004!
+	fh.services["svc-v6-host"] = &sdk.Service{
+		ID:        "svc-v6-host",
+		UserID:    "u-v6",
+		UserEmail: "v6@example.com",
+		Hostname:  "sdlt-v6-vm",
+		Status:    "active",
+		IPv4:      []string{"100.64.100.12/22"},
+		IPv6:      []string{"2408:8719:1200:123:129:211:231:8003/113"},
+		Node:      sdk.Node{ID: "node-1", Name: "axuan"},
+		VMID:      102,
+	}
+	fh.services["svc-v6-delegated"] = &sdk.Service{
+		ID:        "svc-v6-delegated",
+		UserID:    "u-del",
+		UserEmail: "del@example.com",
+		Hostname:  "delegated-v6-vm",
+		Status:    "active",
+		IPv6:      []string{"2001:db8:abcd:1::/64"},
+		Node:      sdk.Node{ID: "node-1", Name: "axuan"},
+		VMID:      103,
+	}
+
+	idx := buildServiceIPIndex()
+	if got := idx.Lookup("100.64.100.12"); got.ServiceID != "svc-v6-host" || got.VMID != 102 {
+		t.Fatalf("IPv4 lookup failed: %+v", got)
+	}
+	if got := idx.Lookup("2408:8719:1200:123:129:211:231:8003"); got.ServiceID != "svc-v6-host" {
+		t.Fatalf("exact IPv6 host CIDR lookup failed: %+v", got)
+	}
+	if got := idx.Lookup("2408:8719:1200:123:129:211:231:8004"); got.ServiceID != "" || got.Hostname != "未纳管主机" {
+		t.Fatalf("neighboring IPv6 :8004 falsely matched :8003/113: %+v", got)
+	}
+	if got := idx.Lookup("2001:db8:abcd:1::999"); got.ServiceID != "svc-v6-delegated" {
+		t.Fatalf("delegated IPv6 /64 prefix lookup failed: %+v", got)
+	}
+}
+
+func TestDNSAudit_DualSourceScan_Dedup_Notify_Webhook_And_AdminUI(t *testing.T) {
+	fh := setupEnv(t)
+	fh.plans = []sdk.Plan{
+		{ID: "plan-std", Name: "基础 KVM 套餐", CPUCores: 2, MemoryMB: 2048, DiskGB: 40, Location: "CN", Active: true},
+		{ID: "plan-pro", Name: "高阶 KVM 套餐", CPUCores: 4, MemoryMB: 4096, DiskGB: 80, Location: "CN", Active: true},
+	}
+	oldNow := nowUTC
+	fixedNow := time.Date(2026, 12, 14, 10, 30, 0, 0, time.UTC)
+	nowUTC = func() time.Time { return fixedNow }
+	defer func() { nowUTC = oldNow }()
+
+	fg := newMockFortiGateCustom("FGT-AUDIT", "vipgrp-nat-233", 20, "test-bearer-token")
+	fh.fg = fg
+	fh.fgs["123.129.211.232"] = fg
+
+	// VM std (100.64.100.10) triggers plaintext DNS weixin + query/response dedup;
+	// VM pro (2408:...:8020) triggers HTTPS SNI weibo over IPv6;
+	// WAN inbound (port1) should be ignored; stale old log > 1h ignored on first auto tick.
+	tNow := fixedNow.UnixNano()
+	tOld := fixedNow.Add(-2 * time.Hour).UnixNano()
+	fg.dnsLogs = []FortiDNSLog{
+		{
+			Date: "2026-12-14", Time: "10:29:10", EventTime: flexInt64(tNow - 20),
+			EventType: "dns-query", SessionID: 1001, SrcIP: "100.64.100.10",
+			SrcIntf: "port2", SrcMAC: "bc:24:11:10:ed:c9", QName: "weixin.qq.com", Action: "pass",
+		},
+		{
+			Date: "2026-12-14", Time: "10:29:11", EventTime: flexInt64(tNow - 10),
+			EventType: "dns-response", SessionID: 1001, SrcIP: "100.64.100.10",
+			SrcIntf: "port2", SrcMAC: "bc:24:11:10:ed:c9", QName: "weixin.qq.com", Action: "block",
+		},
+		{
+			Date: "2026-12-14", Time: "10:29:12", EventTime: flexInt64(tNow - 5),
+			EventType: "dns-query", SessionID: 1002, SrcIP: "8.8.8.8",
+			SrcIntf: "port1", QName: "weibo.com", Action: "pass",
+		},
+		{
+			Date: "2026-12-14", Time: "08:00:00", EventTime: flexInt64(tOld),
+			EventType: "dns-query", SessionID: 999, SrcIP: "100.64.100.10",
+			SrcIntf: "port2", QName: "zhihu.com", Action: "pass",
+		},
+	}
+	fg.webLogs = []FortiWebFilterLog{
+		{
+			Date: "2026-12-14", Time: "10:29:50", EventTime: flexInt64(tNow),
+			EventType: "urlmonitor", SessionID: 2001, SrcIP: "2408:8719:1200:123:129:211:231:8020",
+			SrcIntf: "port2", Hostname: "m.weibo.cn", URL: "https://m.weibo.cn/", Action: "block",
+		},
+	}
+
+	cfg := baseTestConfig()
+	cfg["audit_webhook_url"] = "https://api.telegram.org"
+
+	// Non-staff user must never trigger admin audit actions.
+	denyResp := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "audit_scan_now",
+		Actor:  sdk.Actor{Type: "customer", ID: "u-1"},
+		Config: cfg,
+	})
+	if denyResp.UserError == "" {
+		t.Fatalf("expected non-staff rejection on audit_scan_now")
+	}
+
+	// Bind staff recipient & save external TG settings.
+	staffID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	bindResp := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "audit_bind_self",
+		Actor:  sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"},
+		Config: cfg,
+	})
+	assertUIContract(t, bindResp)
+
+	saveResp := handle(&sdk.Request{
+		Kind:   sdk.KindAdminPage,
+		Action: "audit_config_save",
+		Actor:  sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"},
+		Config: cfg,
+		Input: map[string]string{
+			"enabled":            "true",
+			"enable_dns":         "true",
+			"enable_sni":         "true",
+			"poll_interval_sec":  "60",
+			"cooldown_min":       "15",
+			"rules":              "weixin\nweibo\ngov.cn\nzhihu",
+			"notify_inbox":       "true",
+			"telegram_bot_token": "123456:TEST-TG-TOKEN",
+			"telegram_chat_id":   "-100123456",
+		},
+	})
+	assertUIContract(t, saveResp)
+
+	// Run auto tick!
+	tickResp := handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if tickResp.Error != "" {
+		t.Fatalf("tick must not return error: %s", tickResp.Error)
+	}
+
+	alerts := loadDNSAuditAlerts()
+	if len(alerts) != 2 {
+		t.Fatalf("expected exactly 2 deduplicated alerts (1 dns weixin, 1 sni weibo), got %d: %+v", len(alerts), alerts)
+	}
+	if len(fh.notifies) != 1 {
+		t.Fatalf("expected 1 aggregated notify.send call, got %d", len(fh.notifies))
+	}
+	n := fh.notifies[0]
+	if n.Target != staffID || n.Channel != "dns_audit_alert" {
+		t.Fatalf("unexpected notify metadata: %+v", n)
+	}
+	if !strings.Contains(n.Body, "vm-std-01") || !strings.Contains(n.Body, "weixin.qq.com") || !strings.Contains(n.Body, "vm-pro-01") || !strings.Contains(n.Body, "m.weibo.cn") {
+		t.Fatalf("aggregated notify missing server or domain attribution: %s", n.Body)
+	}
+	if len(fh.webhooks) != 1 || !strings.Contains(fh.webhooks[0].URL, "/bot123456:TEST-TG-TOKEN/sendMessage") || !strings.Contains(fh.webhooks[0].Body, `"-100123456"`) {
+		t.Fatalf("unexpected Telegram webhook dispatch: %+v", fh.webhooks)
+	}
+
+	// Second tick 15s later must be throttled by PollIntervalSec (60s).
+	fixedNow = fixedNow.Add(15 * time.Second)
+	res2, err := RunDNSAuditScan(mustParseSettings(t, cfg), false)
+	if err != nil || !res2.Skipped {
+		t.Fatalf("expected 15s tick to be throttled, got skipped=%v err=%v", res2, err)
+	}
+
+	// Next poll at +70s with same hits within 15m cooldown merges hits cleanly without spamming notify.send.
+	fixedNow = fixedNow.Add(70 * time.Second)
+	fg.dnsLogs = append(fg.dnsLogs, FortiDNSLog{
+		Date: "2026-12-14", Time: "10:31:10", EventTime: flexInt64(fixedNow.UnixNano()),
+		EventType: "dns-query", SessionID: 1003, SrcIP: "100.64.100.10",
+		SrcIntf: "port2", QName: "weixin.qq.com", Action: "pass",
+	})
+	_ = handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	alerts = loadDNSAuditAlerts()
+	if len(alerts) != 2 || len(fh.notifies) != 1 {
+		t.Fatalf("expected cooldown to merge hit without duplicate notify, alerts=%d notifies=%d", len(alerts), len(fh.notifies))
+	}
+	foundHits2 := false
+	for _, a := range alerts {
+		if a.Domain == "weixin.qq.com" && a.Hits == 2 {
+			foundHits2 = true
+		}
+	}
+	if !foundHits2 {
+		t.Fatalf("expected weixin.qq.com hits to merge to 2, got %+v", alerts)
+	}
+
+	// HTTP 404 on webfilter endpoint when logs not generated yet must not fail scan, and transient error on tick must not trip circuit breaker!
+	fg.web404 = true
+	fixedNow = fixedNow.Add(70 * time.Second)
+	tick404 := handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if tick404.Error != "" {
+		t.Fatalf("404 webfilter must yield empty tick response, got %s", tick404.Error)
+	}
+	fg.nextErr = errors.New("network timeout")
+	fixedNow = fixedNow.Add(70 * time.Second)
+	tickErr := handle(&sdk.Request{Kind: sdk.KindEvent, Event: &sdk.Event{Name: sdk.EventTick}, Config: cfg})
+	if tickErr.Error != "" {
+		t.Fatalf("tick transient gateway error must be recorded in state instead of Response.Error, got %s", tickErr.Error)
+	}
+
+	// Render admin dns_audit & overview tabs with active alerts: must have zero parentheses & valid contracts!
+	for _, tab := range []string{"overview", "dns_audit"} {
+		adm := handle(&sdk.Request{
+			Kind: sdk.KindAdminPage, Actor: sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"},
+			Config: cfg, Input: map[string]string{"tab": tab},
+		})
+		assertUIContract(t, adm)
+		for _, s := range collectUIStrings(adm) {
+			if strings.ContainsAny(s, "()（）") {
+				t.Fatalf("admin tab %q contains parentheses with live alerts: %q", tab, s)
+			}
+			if strings.Contains(s, "123456:TEST-TG-TOKEN") {
+				t.Fatalf("telegram bot token leaked in admin UI: %q", s)
+			}
+		}
+	}
+
+	// Admin Service Panel on vm-std-01 must surface danger callout banner, while Client Panel leaks NOTHING.
+	svcStd := fh.services["11111111-2222-3333-4444-555555555555"]
+	admSvc := handle(&sdk.Request{
+		Kind: sdk.KindAdminServicePanel, Service: svcStd,
+		Actor: sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"}, Config: cfg,
+	})
+	assertUIContract(t, admSvc)
+	if len(admSvc.Blocks) == 0 || admSvc.Blocks[0].Type != "callout" || admSvc.Blocks[0].Tone != "danger" {
+		t.Fatalf("expected danger audit callout on admin_service_panel, got %+v", admSvc.Blocks)
+	}
+	cliResp := handle(&sdk.Request{
+		Kind: sdk.KindClientPanel, Service: svcStd,
+		Actor: sdk.Actor{Type: "customer", ID: "u-1"}, Config: cfg,
+	})
+	for _, s := range collectUIStrings(cliResp) {
+		if strings.Contains(s, "weixin") || strings.Contains(s, "域名审计") {
+			t.Fatalf("client panel must never expose audit findings: %q", s)
+		}
+	}
+
+	// Test DingTalk / Feishu / WeCom / generic webhook formatting + Test notification action + Ignore & Ack flows.
+	for _, whURL := range []string{
+		"https://oapi.dingtalk.com/robot/send?access_token=abc",
+		"https://open.feishu.cn/open-apis/bot/v2/hook/xyz",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=k1",
+		"https://hooks.example.com/audit",
+	} {
+		cfg["audit_webhook_url"] = whURL
+		testNotif := handle(&sdk.Request{
+			Kind: sdk.KindAdminPage, Action: "audit_test_notify",
+			Actor: sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"}, Config: cfg,
+		})
+		assertUIContract(t, testNotif)
+	}
+	if len(fh.webhooks) != 5 {
+		t.Fatalf("expected 5 total webhook calls (1 TG + 4 test hooks), got %d", len(fh.webhooks))
+	}
+
+	// Ignore domain and ack remaining, then clear.
+	var weixinID string
+	for _, a := range loadDNSAuditAlerts() {
+		if a.Domain == "weixin.qq.com" {
+			weixinID = a.ID
+		}
+	}
+	ignResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "audit_ignore_domain",
+		Actor:  sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"},
+		Config: cfg, Input: map[string]string{"alert_id": weixinID},
+	})
+	assertUIContract(t, ignResp)
+	if countOpenAuditAlerts(loadDNSAuditAlerts()) != 1 {
+		t.Fatalf("expected 1 open alert remaining after ignoring weixin.qq.com")
+	}
+
+	ackAll := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "audit_ack_all",
+		Actor: sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"}, Config: cfg,
+	})
+	assertUIContract(t, ackAll)
+	if countOpenAuditAlerts(loadDNSAuditAlerts()) != 0 {
+		t.Fatalf("expected 0 open alerts after ack_all")
+	}
+
+	clearResp := handle(&sdk.Request{
+		Kind: sdk.KindAdminPage, Action: "audit_clear_acked",
+		Actor: sdk.Actor{Type: "staff", ID: staffID, Email: "admin@idc.test"}, Config: cfg,
+	})
+	assertUIContract(t, clearResp)
+	if len(loadDNSAuditAlerts()) != 0 {
+		t.Fatalf("expected 0 alerts after clear_acked")
+	}
+}
+
+func TestDNSAudit_KVCapEnforcement(t *testing.T) {
+	_ = setupEnv(t)
+	var big []DNSAuditAlert
+	longDom := strings.Repeat("sub.", 120) + "weixin.qq.com"
+	for i := 0; i < 120; i++ {
+		big = append(big, DNSAuditAlert{
+			ID: fmt.Sprintf("aud-%d", i), GatewayID: "default", GatewayName: "默认网关",
+			Source: "dns", ServiceID: "svc-1", Hostname: "vm-01", SrcIP: "100.64.100.10",
+			Domain: longDom, MatchedRule: "weixin", LastSeen: "2026-12-14 10:00:00", LastEventTime: int64(i), Hits: 1,
+		})
+	}
+	if err := saveDNSAuditAlerts(big); err != nil {
+		t.Fatalf("saveDNSAuditAlerts failed: %v", err)
+	}
+	raw, ok, _ := host.KVGet(kvKeyDNSAuditAlert)
+	if !ok || len(raw) > maxAuditKVBytes {
+		t.Fatalf("expected saved audit alerts JSON <= %d bytes, got %d", maxAuditKVBytes, len(raw))
+	}
+}
+
+func mustParseSettings(t *testing.T, raw map[string]string) *Settings {
+	t.Helper()
+	s, err := parseSettings(raw)
+	if err != nil {
+		t.Fatalf("parseSettings: %v", err)
+	}
+	return effectiveSettingsWithDefaultQuota(s)
 }

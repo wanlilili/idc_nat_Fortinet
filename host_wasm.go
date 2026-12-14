@@ -104,3 +104,14 @@ func (wasmHost) Audit(action, targetType, targetID, detail, result string) {
 }
 
 func (wasmHost) Log(level, msg string) { sdk.Log(level, msg) }
+
+func (wasmHost) NotifySend(targetUserID, channel, title, body string) error {
+	_, err := sdk.Call(&sdk.HostCall{
+		Op:          sdk.OpNotifySend,
+		Target:      targetUserID,
+		Channel:     channel,
+		NotifyTitle: title,
+		NotifyBody:  body,
+	})
+	return err
+}

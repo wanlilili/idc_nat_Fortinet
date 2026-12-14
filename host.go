@@ -23,6 +23,7 @@ type Host interface {
 	Plans() ([]sdk.Plan, error)
 	Audit(action, targetType, targetID, detail, result string)
 	Log(level, msg string)
+	NotifySend(targetUserID, channel, title, body string) error
 }
 
 var host Host

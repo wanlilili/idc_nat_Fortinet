@@ -542,3 +542,121 @@ func (c *FortiClient) ChooseTargetBucket(prefix string, maxPerBucket int) (strin
 	}
 	return chosen, summaries, nil
 }
+
+// flexInt64 accepts either JSON numbers or quoted numeric strings returned across FortiOS minor builds.
+type flexInt64 int64
+
+func (f *flexInt64) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	if s == "" || s == "null" {
+		*f = 0
+		return nil
+	}
+	if strings.HasPrefix(s, "\"") {
+		unq, err := strconv.Unquote(s)
+		if err != nil {
+			return err
+		}
+		s = strings.TrimSpace(unq)
+	}
+	if s == "" {
+		*f = 0
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return err
+	}
+	*f = flexInt64(n)
+	return nil
+}
+
+// FortiDNSLog matches FortiOS /api/v2/log/disk/dns/dns log entries.
+type FortiDNSLog struct {
+	Date      string    `json:"date"`
+	Time      string    `json:"time"`
+	EventTime flexInt64 `json:"eventtime"`
+	EventType string    `json:"eventtype"`
+	SessionID flexInt64 `json:"sessionid"`
+	XID       flexInt64 `json:"xid"`
+	SrcIP     string    `json:"srcip"`
+	SrcIntf   string    `json:"srcintf"`
+	SrcMAC    string    `json:"srcmac"`
+	DstIP     string    `json:"dstip"`
+	QName     string    `json:"qname"`
+	QType     string    `json:"qtype"`
+	Action    string    `json:"action"`
+	Msg       string    `json:"msg"`
+	PolicyID  flexInt64 `json:"policyid"`
+}
+
+// FortiWebFilterLog matches FortiOS /api/v2/log/disk/webfilter/webfilter log entries.
+type FortiWebFilterLog struct {
+	Date      string    `json:"date"`
+	Time      string    `json:"time"`
+	EventTime flexInt64 `json:"eventtime"`
+	EventType string    `json:"eventtype"`
+	SessionID flexInt64 `json:"sessionid"`
+	SrcIP     string    `json:"srcip"`
+	SrcIntf   string    `json:"srcintf"`
+	DstIP     string    `json:"dstip"`
+	Hostname  string    `json:"hostname"`
+	URL       string    `json:"url"`
+	Action    string    `json:"action"`
+	Msg       string    `json:"msg"`
+	PolicyID  flexInt64 `json:"policyid"`
+}
+
+func clampLogRows(rows int) int {
+	if rows <= 0 {
+		return 200
+	}
+	if rows > 500 {
+		return 500
+	}
+	return rows
+}
+
+// ListDNSLogs fetches recent disk DNS filter logs; HTTP 404 (no log file yet) yields an empty slice.
+func (c *FortiClient) ListDNSLogs(rows int) ([]FortiDNSLog, error) {
+	path := fmt.Sprintf("/api/v2/log/disk/dns/dns?rows=%d", clampLogRows(rows))
+	status, env, raw, err := c.doJSON("GET", path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == 404 {
+		return nil, nil
+	}
+	if status < 200 || status >= 300 {
+		return nil, formatFortiFailure("读取飞塔 DNS 审计日志", status, env, raw)
+	}
+	var items []FortiDNSLog
+	if len(env.Results) > 0 && string(env.Results) != "null" {
+		if err := json.Unmarshal(env.Results, &items); err != nil {
+			return nil, fmt.Errorf("解析飞塔 DNS 日志失败: %w", err)
+		}
+	}
+	return items, nil
+}
+
+// ListWebFilterLogs fetches recent disk webfilter logs (capturing HTTPS SNI); HTTP 404 yields empty.
+func (c *FortiClient) ListWebFilterLogs(rows int) ([]FortiWebFilterLog, error) {
+	path := fmt.Sprintf("/api/v2/log/disk/webfilter/webfilter?rows=%d", clampLogRows(rows))
+	status, env, raw, err := c.doJSON("GET", path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status == 404 {
+		return nil, nil
+	}
+	if status < 200 || status >= 300 {
+		return nil, formatFortiFailure("读取飞塔 HTTPS/WebFilter 审计日志", status, env, raw)
+	}
+	var items []FortiWebFilterLog
+	if len(env.Results) > 0 && string(env.Results) != "null" {
+		if err := json.Unmarshal(env.Results, &items); err != nil {
+			return nil, fmt.Errorf("解析飞塔 HTTPS 审计日志失败: %w", err)
+		}
+	}
+	return items, nil
+}

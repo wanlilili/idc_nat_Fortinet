@@ -410,6 +410,26 @@ func renderAdminServicePanel(cfg *Settings, svc *sdk.Service, activeTab string, 
 	adminSlotsBlocks := buildAdminServiceSlotsBlocks(cfg, svc, st, apiReady)
 
 	blocks := []sdk.Block{}
+	if openAudits := loadServiceOpenAuditAlerts(svc, intIPDisplay); len(openAudits) > 0 {
+		limit := len(openAudits)
+		if limit > 5 {
+			limit = 5
+		}
+		var parts []string
+		for _, a := range openAudits[:limit] {
+			src := "明文 DNS"
+			if a.Source == "sni" {
+				src = "HTTPS SNI"
+			}
+			parts = append(parts, fmt.Sprintf("%s · %s · 命中 %d 次 · 最近 %s", a.Domain, src, a.Hits, a.LastSeen))
+		}
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "danger",
+			Title: fmt.Sprintf("检测到 %d 项未处理域名审计告警", len(openAudits)),
+			Text:  strings.Join(parts, "；") + "。请前往后台插件管理页域名审计页签核查并消警。",
+		})
+	}
 	if ctxErr != nil && gw == nil {
 		blocks = append(blocks, sdk.Block{
 			Type:  "callout",

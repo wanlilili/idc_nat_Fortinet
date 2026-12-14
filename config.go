@@ -24,6 +24,7 @@ const (
 type Settings struct {
 	FortigateURL               string
 	ExtraFortigateURLs         string
+	AuditWebhookURL            string
 	FortigateToken             string
 	FortigateCAPEM             string
 	FortigateVDOM              string
@@ -251,6 +252,7 @@ func parseSettings(raw map[string]string) (*Settings, error) {
 	s := &Settings{
 		FortigateURL:               strings.TrimRight(strings.TrimSpace(raw["fortigate_url"]), "/"),
 		ExtraFortigateURLs:         strings.TrimSpace(raw["extra_fortigate_urls"]),
+		AuditWebhookURL:            strings.TrimSpace(raw["audit_webhook_url"]),
 		FortigateToken:             strings.TrimSpace(raw["fortigate_token"]),
 		FortigateCAPEM:             strings.TrimSpace(raw["fortigate_ca_pem"]),
 		FortigateVDOM:              strings.TrimSpace(raw["fortigate_vdom"]),
@@ -348,6 +350,12 @@ func parseSettings(raw map[string]string) (*Settings, error) {
 			if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 				return s, fmt.Errorf("extra_fortigate_urls 中的 %q 必须是以 https:// 开头的有效地址", tok)
 			}
+		}
+	}
+	if s.AuditWebhookURL != "" {
+		u, err := url.Parse(s.AuditWebhookURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+			return s, errors.New("audit_webhook_url 必须是以 https:// 开头的有效地址")
 		}
 	}
 	return s, nil

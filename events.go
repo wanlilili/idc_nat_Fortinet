@@ -16,6 +16,9 @@ func handleEvent(cfg *Settings, req *sdk.Request) *sdk.Response {
 		clearHealthSnapshot()
 		return &sdk.Response{}
 
+	case sdk.EventTick:
+		return HandleDNSAuditTick(cfg)
+
 	case sdk.EventServiceProvisioned:
 		if req.Service == nil {
 			return &sdk.Response{}

@@ -518,6 +518,176 @@ func handleAdminPage(cfg *Settings, req *sdk.Request) *sdk.Response {
 		}
 		appendAuditLogWithGw(staffLabel, "", ip, gwID, gwID, "移除公网入口", ip, "warning")
 		return renderAdminPage(cfg, "pools", searchQuery, &sdk.Notice{Tone: "warning", Text: "已移除备用公网入口 " + ip}, "pool delete "+ip)
+
+	case "audit_scan_now":
+		scanRes, err := RunDNSAuditScan(cfg, true)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		tone := "success"
+		if len(scanRes.Errors) > 0 {
+			tone = "warning"
+		} else if scanRes.NewAlerts > 0 {
+			tone = "danger"
+		}
+		msg := emptyFallback(scanRes.Message, "域名审计扫描已完成")
+		if scanRes.NotifyStatus != "" {
+			msg += " · " + scanRes.NotifyStatus
+		}
+		if len([]rune(msg)) > 260 {
+			msg = string([]rune(msg)[:260])
+		}
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: tone, Text: msg}, "dns audit scan now")
+
+	case "audit_bind_self":
+		added, err := BindAuditRecipient(req.Actor.ID, req.Actor.Email)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		msg := "当前管理员已在告警接收列表中，信息已同步更新"
+		if added {
+			msg = fmt.Sprintf("已绑定当前账号 %s 接收站内与邮箱审计告警", emptyFallback(req.Actor.Email, req.Actor.ID))
+		}
+		appendAuditLog(staffLabel, "", "", "绑定告警接收人", emptyFallback(req.Actor.Email, req.Actor.ID), "info")
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "success", Text: msg}, "dns audit bind self")
+
+	case "audit_recipient_add":
+		uid := TrimInput(req.Input, "user_id")
+		if !looksLikeUUID(uid) {
+			return &sdk.Response{UserError: "请填写有效的管理员 UUID 标识"}
+		}
+		email := SanitizeRemark(TrimInput(req.Input, "email"))
+		added, err := BindAuditRecipient(uid, email)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		msg := "接收人已存在，备注邮箱已更新"
+		if added {
+			msg = "已新增管理员告警接收人：" + emptyFallback(email, uid)
+		}
+		appendAuditLog(staffLabel, "", "", "新增告警接收人", emptyFallback(email, uid), "info")
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "success", Text: msg}, "dns audit recipient add")
+
+	case "audit_recipient_remove":
+		uid := TrimInput(req.Input, "user_id")
+		removed, err := RemoveAuditRecipient(uid)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		if !removed {
+			return &sdk.Response{UserError: "未找到待移除的告警接收人"}
+		}
+		appendAuditLog(staffLabel, "", "", "移除告警接收人", uid, "warning")
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "warning", Text: "已移除告警接收人 " + uid}, "dns audit recipient remove")
+
+	case "audit_test_notify":
+		msg, err := SendTestAuditNotification(cfg)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		appendAuditLog(staffLabel, "", "", "测试告警推送", msg, "info")
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "success", Text: msg}, "dns audit test notify")
+
+	case "audit_config_save":
+		cur := loadDNSAuditConfig()
+		pollSec := cur.PollIntervalSec
+		if v := TrimInput(req.Input, "poll_interval_sec"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 30 || n > 3600 {
+				return &sdk.Response{UserError: "巡检周期必须在 30 至 3600 秒之间"}
+			}
+			pollSec = n
+		}
+		coolMin := cur.CooldownMin
+		if v := TrimInput(req.Input, "cooldown_min"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > 1440 {
+				return &sdk.Response{UserError: "重复告警冷却时间必须在 1 至 1440 分钟之间"}
+			}
+			coolMin = n
+		}
+		rules := cur.Rules
+		if rawRules, ok := req.Input["rules"]; ok {
+			rules = parseMultilineRuleList(rawRules)
+		}
+		ignores := cur.IgnoreDomains
+		if rawIg, ok := req.Input["ignore_domains"]; ok {
+			ignores = parseMultilineRuleList(rawIg)
+		}
+		tgToken := cur.TelegramBotToken
+		if TrimInput(req.Input, "clear_tg_token") == "true" {
+			tgToken = ""
+		} else if tok := TrimInput(req.Input, "telegram_bot_token"); tok != "" {
+			tgToken = tok
+		}
+		tgChat := cur.TelegramChatID
+		if v, ok := req.Input["telegram_chat_id"]; ok {
+			tgChat = strings.TrimSpace(v)
+		}
+		next := DNSAuditConfig{
+			Enabled:          parseBoolDefault(req.Input["enabled"], cur.Enabled),
+			EnableDNS:        parseBoolDefault(req.Input["enable_dns"], cur.EnableDNS),
+			EnableSNI:        parseBoolDefault(req.Input["enable_sni"], cur.EnableSNI),
+			PollIntervalSec:  pollSec,
+			CooldownMin:      coolMin,
+			Rules:            rules,
+			IgnoreDomains:    ignores,
+			NotifyInbox:      parseBoolDefault(req.Input["notify_inbox"], cur.NotifyInbox),
+			Recipients:       cur.Recipients,
+			TelegramBotToken: tgToken,
+			TelegramChatID:   tgChat,
+		}
+		if err := saveDNSAuditConfig(next); err != nil {
+			return &sdk.Response{UserError: "保存审计配置失败：" + err.Error()}
+		}
+		appendAuditLog(staffLabel, "", "", "保存域名审计配置", fmt.Sprintf("规则 %d 条 · 周期 %d 秒 · 冷却 %d 分钟", len(next.Rules), next.PollIntervalSec, next.CooldownMin), "info")
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "success", Text: "已保存域名审计与告警推送规则"}, "dns audit config save")
+
+	case "audit_ack_one":
+		id := TrimInput(req.Input, "alert_id")
+		ok, err := AckAuditAlert(id, staffLabel)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		if !ok {
+			return &sdk.Response{UserError: "该告警已处理或不存在"}
+		}
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "success", Text: "已将该条审计告警标记为已处理"}, "dns audit ack "+id)
+
+	case "audit_ack_all":
+		cnt, err := AckAllAuditAlerts(staffLabel)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		msg := "当前没有待处理的告警记录"
+		if cnt > 0 {
+			msg = fmt.Sprintf("已批量确认处理 %d 条待处理告警", cnt)
+			appendAuditLog(staffLabel, "", "", "批量消警", msg, "info")
+		}
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "success", Text: msg}, "dns audit ack all")
+
+	case "audit_ignore_domain":
+		id := TrimInput(req.Input, "alert_id")
+		dom, acked, err := IgnoreDomainAndAck(id, staffLabel)
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		appendAuditLog(staffLabel, "", "", "加入审计忽略白名单", fmt.Sprintf("域名 %s · 消除 %d 条待处理告警", dom, acked), "info")
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{
+			Tone: "success",
+			Text: fmt.Sprintf("已将 %s 加入忽略白名单，并消除 %d 条关联告警", dom, acked),
+		}, "dns audit ignore "+dom)
+
+	case "audit_clear_acked":
+		removed, err := ClearAckedAuditAlerts()
+		if err != nil {
+			return &sdk.Response{UserError: err.Error()}
+		}
+		msg := "暂无可清理的已处理记录"
+		if removed > 0 {
+			msg = fmt.Sprintf("已清理 %d 条历史已处理告警", removed)
+		}
+		return renderAdminPage(cfg, "dns_audit", searchQuery, &sdk.Notice{Tone: "info", Text: msg}, "dns audit clear acked")
 	}
 
 	return renderAdminPage(cfg, "overview", searchQuery, nil, "")
@@ -600,6 +770,27 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 		allPoolIPs[emptyFallback(p.GatewayID, "default")+":"+p.IP] = true
 	}
 
+	auditCfg := loadDNSAuditConfig()
+	auditState := loadDNSAuditState()
+	auditAlerts := loadDNSAuditAlerts()
+	openAlerts := countOpenAuditAlerts(auditAlerts)
+
+	auditMetricVal := "已启用 · 0 告警"
+	auditMetricTone := "success"
+	if !auditCfg.Enabled {
+		auditMetricVal = "已停用"
+		auditMetricTone = "neutral"
+	} else if openAlerts > 0 {
+		auditMetricVal = fmt.Sprintf("%d 条待处理", openAlerts)
+		auditMetricTone = "danger"
+	}
+	auditMetricSub := fmt.Sprintf("规则 %d 条 · 接收人 %d 位", len(auditCfg.Rules), len(auditCfg.Recipients))
+
+	auditTabBadge := ""
+	if openAlerts > 0 {
+		auditTabBadge = strconv.Itoa(openAlerts)
+	}
+
 	hero := &sdk.HeroSpec{
 		Icon:        "Shield",
 		Eyebrow:     "多区域网关调度",
@@ -627,10 +818,10 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 				Tone:  "info",
 			},
 			{
-				Label: "默认配额",
-				Value: fmt.Sprintf("%d 端口 / %d 白名单", cfg.DefaultPortQuota, cfg.DefaultWhitelistQuota),
-				Sub:   "未匹配套餐时的默认分配档位",
-				Tone:  "success",
+				Label: "域名审计",
+				Value: auditMetricVal,
+				Sub:   auditMetricSub,
+				Tone:  auditMetricTone,
 			},
 		},
 		Actions: []sdk.Button{
@@ -639,6 +830,11 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 				Action: "health_check_all",
 				Style:  "primary",
 				Values: map[string]string{"tab": emptyFallback(activeTab, "overview")},
+			},
+			{
+				Label:  "域名审计扫描",
+				Action: "audit_scan_now",
+				Style:  "secondary",
 			},
 			{
 				Label:  "全网对账扫描",
@@ -669,7 +865,14 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 						ID:     "overview",
 						Label:  "概览与审计",
 						Icon:   "CheckCircle",
-						Blocks: buildAdminOverviewTab(cfg, gws, healthMap, nodes, unallowedURLs),
+						Blocks: buildAdminOverviewTab(cfg, gws, healthMap, nodes, unallowedURLs, auditAlerts),
+					},
+					{
+						ID:     "dns_audit",
+						Label:  "域名审计",
+						Icon:   "Warning",
+						Badge:  auditTabBadge,
+						Blocks: buildAdminDNSAuditTab(cfg, auditCfg, auditState, auditAlerts),
 					},
 					{
 						ID:     "gateways",
@@ -707,8 +910,341 @@ func renderAdminPage(cfg *Settings, activeTab, searchQuery string, notice *sdk.N
 	}
 }
 
-func buildAdminOverviewTab(cfg *Settings, gws []FortiGateway, healthMap map[string]*FortiHealthSnapshot, nodes []sdk.Node, unallowedURLs []string) []sdk.Block {
+func buildAdminDNSAuditTab(cfg *Settings, auditCfg DNSAuditConfig, state DNSAuditRuntimeState, alerts []DNSAuditAlert) []sdk.Block {
 	var blocks []sdk.Block
+
+	openCnt := countOpenAuditAlerts(alerts)
+	hasExternal := cfg != nil && strings.TrimSpace(cfg.AuditWebhookURL) != ""
+	if len(auditCfg.Recipients) == 0 && !hasExternal {
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "warning",
+			Title: "尚未配置告警接收渠道",
+			Text:  "请点击下方绑定当前账号接收通知，或在插件设置填写外部推送地址，否则审计命中仅保留在后台列表中。",
+		})
+	}
+	if state.LastError != "" {
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "warning",
+			Title: "最近一次巡检存在节点异常",
+			Text:  state.LastError,
+		})
+	}
+
+	sourceLabel := "未开启"
+	switch {
+	case auditCfg.EnableDNS && auditCfg.EnableSNI:
+		sourceLabel = "明文 DNS · HTTPS SNI"
+	case auditCfg.EnableDNS:
+		sourceLabel = "仅明文 DNS"
+	case auditCfg.EnableSNI:
+		sourceLabel = "仅 HTTPS SNI"
+	}
+
+	statusVal := "已停用"
+	statusTone := "neutral"
+	if auditCfg.Enabled {
+		statusVal = fmt.Sprintf("启用 · 每 %d 秒", auditCfg.PollIntervalSec)
+		statusTone = "success"
+	}
+
+	channelVal := fmt.Sprintf("站内 %d 人 · 外部%s", len(auditCfg.Recipients), boolText(hasExternal, "已启用", "未配置"))
+	blocks = append(blocks, sdk.Block{
+		Type:  "stats",
+		Title: "域名审计运行状态",
+		Items: []sdk.KV{
+			{Label: "待处理告警", Value: fmt.Sprintf("%d 条", openCnt), Tone: boolText(openCnt > 0, "danger", "success")},
+			{Label: "自动巡检", Value: statusVal, Tone: statusTone},
+			{Label: "监控数据源", Value: sourceLabel, Tone: "info"},
+			{Label: "通知渠道", Value: channelVal, Tone: boolText(len(auditCfg.Recipients) > 0 || hasExternal, "success", "warning")},
+		},
+	})
+
+	if state.LastScanAt != "" || state.LastScanSummary != "" {
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "info",
+			Title: "最近巡检摘要 · " + emptyFallback(state.LastScanAt, "待执行"),
+			Text:  emptyFallback(state.LastScanSummary, "系统后台每分钟自动巡检一次在线网关日志，也可手动点击立即扫描。"),
+		})
+	}
+
+	tgPlaceholder := "未设置，留空不修改"
+	if auditCfg.TelegramBotToken != "" {
+		tgPlaceholder = "已保存 " + MaskToken(auditCfg.TelegramBotToken) + "，留空保持不变"
+	}
+
+	configModal := &sdk.ModalSpec{
+		Title:       "域名审计与推送设置",
+		Description: "配置需要监控的敏感关键词与后缀白名单，以及站内和外部机器人通知方式。",
+		SubmitLabel: "保存配置",
+		Fields: []sdk.FormField{
+			{
+				Key:      "enabled",
+				Label:    "自动巡检总开关",
+				Type:     "select",
+				Value:    strconv.FormatBool(auditCfg.Enabled),
+				Required: true,
+				Options: []sdk.SelectOption{
+					{Value: "true", Label: "开启后台自动巡检"},
+					{Value: "false", Label: "暂停后台自动巡检"},
+				},
+			},
+			{
+				Key:      "enable_dns",
+				Label:    "审计明文 DNS 查询",
+				Type:     "select",
+				Value:    strconv.FormatBool(auditCfg.EnableDNS),
+				Required: true,
+				Options: []sdk.SelectOption{
+					{Value: "true", Label: "启用明文 DNS 审计"},
+					{Value: "false", Label: "关闭明文 DNS 审计"},
+				},
+			},
+			{
+				Key:      "enable_sni",
+				Label:    "审计 HTTPS SNI 域名",
+				Type:     "select",
+				Value:    strconv.FormatBool(auditCfg.EnableSNI),
+				Required: true,
+				Options: []sdk.SelectOption{
+					{Value: "true", Label: "启用 HTTPS SNI 审计"},
+					{Value: "false", Label: "关闭 HTTPS SNI 审计"},
+				},
+			},
+			{
+				Key:      "poll_interval_sec",
+				Label:    "自动巡检间隔秒数",
+				Type:     "number",
+				Value:    strconv.Itoa(auditCfg.PollIntervalSec),
+				Required: true,
+				Help:     "支持 30 至 3600 秒，默认 60 秒",
+			},
+			{
+				Key:      "cooldown_min",
+				Label:    "重复告警冷却分钟",
+				Type:     "number",
+				Value:    strconv.Itoa(auditCfg.CooldownMin),
+				Required: true,
+				Help:     "同一实例同一规则在该窗口内仅推送一次",
+			},
+			{
+				Key:   "rules",
+				Label: "审计关键词或域名规则",
+				Type:  "textarea",
+				Value: strings.Join(auditCfg.Rules, "\n"),
+				Help:  "每行或英文逗号分隔；不含点号按子串匹配，含点号按域名后缀匹配",
+			},
+			{
+				Key:   "ignore_domains",
+				Label: "忽略域名白名单",
+				Type:  "textarea",
+				Value: strings.Join(auditCfg.IgnoreDomains, "\n"),
+				Help:  "命中忽略列表的域名及子域名不会生成告警",
+			},
+			{
+				Key:      "notify_inbox",
+				Label:    "站内通知中心推送",
+				Type:     "select",
+				Value:    strconv.FormatBool(auditCfg.NotifyInbox),
+				Required: true,
+				Options: []sdk.SelectOption{
+					{Value: "true", Label: "启用 · 自动扇出站内信、邮箱及已绑定的 Telegram"},
+					{Value: "false", Label: "关闭站内通知中心推送"},
+				},
+			},
+			{
+				Key:         "telegram_bot_token",
+				Label:       "外部 Telegram Bot 令牌",
+				Type:        "password",
+				Value:       "",
+				Placeholder: tgPlaceholder,
+				Help:        "仅当插件设置外部推送地址填写 api.telegram.org 基础域名时使用",
+			},
+			{
+				Key:   "telegram_chat_id",
+				Label: "外部 Telegram 会话编号",
+				Type:  "text",
+				Value: auditCfg.TelegramChatID,
+				Help:  "目标群组或频道的 Chat ID",
+			},
+			{
+				Key:   "clear_tg_token",
+				Label: "清除已保存的外部机器人令牌",
+				Type:  "bool",
+				Value: "false",
+			},
+		},
+	}
+
+	addRecModal := &sdk.ModalSpec{
+		Title:       "添加站内通知管理员",
+		Description: "填写计费平台管理员账号 UUID 后，审计告警将同步推送至其站内信、邮箱与已绑定 Telegram。",
+		SubmitLabel: "添加接收人",
+		Fields: []sdk.FormField{
+			{Key: "user_id", Label: "管理员用户 UUID", Type: "text", Required: true, Placeholder: "例如 00000000-0000-0000-0000-000000000000"},
+			{Key: "email", Label: "管理员邮箱备注", Type: "text", Placeholder: "可选，用于台账展示"},
+		},
+	}
+
+	var menuBtns []sdk.Button
+	menuBtns = append(menuBtns, sdk.Button{
+		Label:  "添加其他接收人",
+		Action: "audit_recipient_add",
+		Modal:  addRecModal,
+	})
+	if openCnt > 0 {
+		menuBtns = append(menuBtns, sdk.Button{
+			Label:   "全部标记已处理",
+			Action:  "audit_ack_all",
+			Confirm: fmt.Sprintf("确认将当前全部 %d 条待处理告警标记为已处理？", openCnt),
+		})
+	}
+	if len(alerts) > openCnt {
+		menuBtns = append(menuBtns, sdk.Button{
+			Label:   "清理已处理记录",
+			Action:  "audit_clear_acked",
+			Style:   "danger",
+			Confirm: "确认清理所有已处理的审计历史记录？",
+		})
+	}
+
+	blocks = append(blocks, sdk.Block{
+		Type: "actions",
+		Buttons: []sdk.Button{
+			{Label: "立即扫描", Action: "audit_scan_now", Style: "primary"},
+			{Label: "绑定当前账号接收通知", Action: "audit_bind_self", Style: "secondary"},
+			{Label: "发送测试通知", Action: "audit_test_notify", Style: "secondary"},
+			{Label: "规则与推送设置", Action: "audit_config_save", Style: "secondary", Modal: configModal},
+			{Label: "更多操作", Action: "audit_ops_menu", Style: "ghost", Menu: menuBtns},
+		},
+	})
+
+	if len(alerts) == 0 {
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "success",
+			Title: "暂无敏感域名访问告警",
+			Text:  "当前所有网关巡检均未命中敏感域名规则。新产生的明文 DNS 与 HTTPS SNI 告警将自动归属到具体服务器并显示在此处。",
+		})
+	} else {
+		rows := make([]sdk.Row, 0, len(alerts))
+		for _, a := range alerts {
+			srvText := emptyFallback(a.Hostname, "未纳管主机")
+			if a.VMID > 0 {
+				srvText = fmt.Sprintf("%s · VM%d", srvText, a.VMID)
+			}
+			srvSub := emptyFallback(a.NodeName, "未匹配实例")
+			if a.UserEmail != "" {
+				if a.NodeName != "" {
+					srvSub = a.NodeName + " · " + a.UserEmail
+				} else {
+					srvSub = a.UserEmail
+				}
+			}
+			srvLink := ""
+			if a.ServiceID != "" {
+				srvLink = "/admin/services?open=" + a.ServiceID
+			}
+
+			srcKind := "明文 DNS"
+			if a.Source == "sni" {
+				srcKind = "HTTPS SNI"
+			}
+			actLabel := "放行"
+			domTone := "danger"
+			if a.Action == "block" || a.Action == "blocked" {
+				actLabel = "已拦截"
+				domTone = "warning"
+			}
+
+			statusText := "待处理"
+			statusTone := "danger"
+			statusSub := fmt.Sprintf("首次 %s", a.FirstSeen)
+			if a.Acknowledged {
+				statusText = "已处理"
+				statusTone = "success"
+				statusSub = fmt.Sprintf("%s · %s", emptyFallback(a.AckedBy, "管理员"), a.AckedAt)
+				domTone = "neutral"
+			}
+
+			var rowBtns []sdk.Button
+			if !a.Acknowledged {
+				rowBtns = append(rowBtns, sdk.Button{
+					Label:  "标记已处理",
+					Action: "audit_ack_one",
+					Style:  "primary",
+					Values: map[string]string{"alert_id": a.ID},
+				})
+			}
+			rowBtns = append(rowBtns, sdk.Button{
+				Label:   "忽略域名",
+				Action:  "audit_ignore_domain",
+				Style:   "ghost",
+				Confirm: fmt.Sprintf("确认将 %s 加入忽略白名单并消除同类告警？", a.Domain),
+				Values:  map[string]string{"alert_id": a.ID},
+			})
+
+			rows = append(rows, sdk.Row{
+				Cells: []sdk.Cell{
+					{Text: a.LastSeen, Mono: true, Sub: emptyFallback(a.GatewayName, a.GatewayID)},
+					{Text: srvText, Sub: srvSub, Link: srvLink},
+					{Text: a.SrcIP, Mono: true, Sub: srcKind},
+					{Text: a.Domain, Mono: true, Tone: domTone, Sub: fmt.Sprintf("规则 %s · %s · 命中 %d 次", a.MatchedRule, actLabel, a.Hits)},
+					{Text: statusText, Tone: statusTone, Sub: statusSub},
+				},
+				Buttons: rowBtns,
+			})
+		}
+		blocks = append(blocks, sdk.Block{
+			Type:    "table",
+			Title:   fmt.Sprintf("域名审计告警清单 · 共 %d 条", len(alerts)),
+			Columns: []string{"发现时间", "归属服务器", "源地址与来源", "命中域名与规则", "状态与动作"},
+			Rows:    rows,
+		})
+	}
+
+	if len(auditCfg.Recipients) > 0 {
+		recRows := make([]sdk.Row, 0, len(auditCfg.Recipients))
+		for _, rec := range auditCfg.Recipients {
+			recRows = append(recRows, sdk.Row{
+				Cells: []sdk.Cell{
+					{Text: emptyFallback(rec.Email, "未填写邮箱备注")},
+					{Text: rec.UserID, Mono: true},
+					{Text: emptyFallback(rec.AddedAt, "-"), Mono: true},
+				},
+				Buttons: []sdk.Button{{
+					Label:   "移除",
+					Action:  "audit_recipient_remove",
+					Style:   "danger",
+					Confirm: "确认移除该告警接收管理员？",
+					Values:  map[string]string{"user_id": rec.UserID},
+				}},
+			})
+		}
+		blocks = append(blocks, sdk.Block{
+			Type:    "table",
+			Title:   "站内通知接收管理员",
+			Columns: []string{"管理员邮箱", "用户标识", "绑定时间"},
+			Rows:    recRows,
+		})
+	}
+
+	return blocks
+}
+
+func buildAdminOverviewTab(cfg *Settings, gws []FortiGateway, healthMap map[string]*FortiHealthSnapshot, nodes []sdk.Node, unallowedURLs []string, auditAlerts []DNSAuditAlert) []sdk.Block {
+	var blocks []sdk.Block
+	if openCnt := countOpenAuditAlerts(auditAlerts); openCnt > 0 {
+		latest := auditAlerts[0]
+		blocks = append(blocks, sdk.Block{
+			Type:  "callout",
+			Tone:  "danger",
+			Title: fmt.Sprintf("检测到 %d 条待处理敏感域名审计告警", openCnt),
+			Text:  fmt.Sprintf("最新命中：%s · 源地址 %s 访问 %s · 请切换至域名审计页签核查并处置。", emptyFallback(latest.Hostname, "未纳管主机"), latest.SrcIP, latest.Domain),
+		})
+	}
 	if len(unallowedURLs) > 0 {
 		blocks = append(blocks, sdk.Block{
 			Type:  "callout",
