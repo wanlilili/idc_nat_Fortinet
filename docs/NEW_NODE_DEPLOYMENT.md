@@ -160,7 +160,7 @@ proxy vmbr0 {
 }
 EOF
 
-systemctl enable --now ndppd
+systemctl enable ndppd && systemctl restart ndppd
 systemctl status ndppd --no-pager
 ```
 
@@ -186,7 +186,7 @@ qm create 9999 \
 # 2. 导入系统盘 (2GB) 至 local 存储
 unzip -o FGT_VM64_KVM-v7.4.1.F-build2463-FORTINET.out.kvm.zip -d /tmp/fgt-img
 qm importdisk 9999 /tmp/fgt-img/fortios.qcow2 local --format qcow2
-qm set 9999 --scsi0 local:vm-9999-disk-0 --boot order=scsi0;ide2
+qm set 9999 --scsi0 local:9999/vm-9999-disk-0.qcow2 --boot order=scsi0
 
 # 3. 挂载独立 100GB 日志盘 (scsi1) 至 root 存储（严禁将大日志写进 2G local 盘！）
 qm set 9999 --scsi1 root:100,format=qcow2
@@ -256,7 +256,7 @@ ip -6 route show | grep 113
 ### 3.1 替换占位符并导入基线配置
 
 1. 复制基线文件 `fortigate-new-node-baseline.cli` 为 `fortigate-node2-ready.cli`。
-2. 全文严格替换顶部说明中的 **11 个 `<PLACEHOLDER>`** 变量。
+2. 全文严格替换顶部说明中的 **11 个 `<PLACEHOLDER>`** 变量（若宿主机 `vmbr0` 公网 IPv4 子网掩码非 `/24`，例如 `/26` 对应 `255.255.255.192`，请同步修改 `port1` 的 `set ip` 子网掩码后再导入）。
 3. 使用 SSH / 串口或脚本导入（**注意确认本地终端先执行 `config system console -> set output standard`**，且逐段提交后检查无 `Command fail.`）：
 
 基线文件已包含经现网验证的全套能力：

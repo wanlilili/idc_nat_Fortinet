@@ -26,6 +26,10 @@ config system global
     set timezone 55
 end
 
+config system console
+    set output standard
+end
+
 config system dns
     set primary 223.5.5.5
     set secondary 119.29.29.29
@@ -1501,15 +1505,15 @@ end
 
 config ips custom
     edit "IDC.Log4Shell.JNDI"
-        set signature "F-SBID( --attack_id 5590; --name "IDC.Log4Shell.JNDI"; --protocol tcp; --service HTTP; --pattern "${jndi:"; --no_case; --pcre "/\$\{jndi\x3a(ldap|ldaps|rmi|dns|iiop)\x3a/i"; )"
+        set signature "F-SBID( --attack_id 5590; --name \"IDC.Log4Shell.JNDI\"; --protocol tcp; --service HTTP; --pattern \"${jndi:\"; --no_case; --pcre \"/\\$\\{jndi\\x3a(ldap|ldaps|rmi|dns|iiop)\\x3a/i\"; )"
         set comment "Block JNDI Log4Shell exploit attempts"
     next
     edit "IDC.Mining.Stratum"
-        set signature "F-SBID( --attack_id 2220; --name "IDC.Mining.Stratum"; --protocol tcp; --flow from_client; --pattern "mining.subscribe"; --no_case; )"
+        set signature "F-SBID( --attack_id 2220; --name \"IDC.Mining.Stratum\"; --protocol tcp; --flow from_client; --pattern \"mining.subscribe\"; --no_case; )"
         set comment "Block Stratum cryptocurrency mining traffic"
     next
     edit "IDC.Outbound.Scanner.UA"
-        set signature "F-SBID( --attack_id 8427; --name "IDC.Outbound.Scanner.UA"; --protocol tcp; --flow from_client; --service HTTP; --pattern "User-Agent:"; --no_case; --pcre "/User-Agent\x3a[^\r\n]*(sqlmap|nikto|nuclei|masscan|zgrab)/i"; )"
+        set signature "F-SBID( --attack_id 8427; --name \"IDC.Outbound.Scanner.UA\"; --protocol tcp; --flow from_client; --service HTTP; --pattern \"User-Agent:\"; --no_case; --pcre \"/User-Agent\\x3a[^\\r\\n]*(sqlmap|nikto|nuclei|masscan|zgrab)/i\"; )"
         set comment "Block outbound security scanner HTTP signatures"
     next
 end
